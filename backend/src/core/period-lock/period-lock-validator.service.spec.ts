@@ -70,32 +70,4 @@ describe('PeriodLockValidatorService', () => {
       ).rejects.toThrow(/maksimal mundur/i);
     });
   });
-
-  describe('assertOpeningBalanceDate (pengecualian bernama Saldo Awal)', () => {
-    it('tanggal persis sama dengan settings.opening_balance_date -> lolos', async () => {
-      await dataSource.query(
-        `UPDATE settings SET value = '2026-09-01' WHERE key = 'opening_balance_date'`,
-      );
-      const openingDate = new Date(Date.UTC(2026, 8, 1)); // 1 Sept 2026, di masa depan
-
-      await expect(
-        dataSource.transaction((manager) =>
-          service.assertOpeningBalanceDate(openingDate, manager),
-        ),
-      ).resolves.toBeUndefined();
-    });
-
-    it('tanggal tidak cocok dengan settings.opening_balance_date -> error', async () => {
-      await dataSource.query(
-        `UPDATE settings SET value = '2026-09-01' WHERE key = 'opening_balance_date'`,
-      );
-      const wrongDate = new Date(Date.UTC(2026, 8, 2));
-
-      await expect(
-        dataSource.transaction((manager) =>
-          service.assertOpeningBalanceDate(wrongDate, manager),
-        ),
-      ).rejects.toThrow(/harus persis/i);
-    });
-  });
 });

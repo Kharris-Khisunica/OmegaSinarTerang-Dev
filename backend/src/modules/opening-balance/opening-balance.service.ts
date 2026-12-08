@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
-import { DataSource, EntityManager } from 'typeorm';
+import { DataSource } from 'typeorm';
 import { AccountResolverService } from '../../core/account-resolver/account-resolver.service';
 import { PostJournalLineDto } from '../../core/journal-poster/dto/post-journal.dto';
 import { JournalPosterService } from '../../core/journal-poster/journal-poster.service';
@@ -25,7 +25,18 @@ export interface OpeningBalanceVerifyResult {
   lotValue: number;
   ledgerValue: number;
   difference: number;
+  /**
+   * Batas selisih yang masih sisa pembulatan (hotfix 08 Des 2026): jurnal
+   * Persediaan memakai nilai rupiah persis (qty × harga yang diketik),
+   * sedangkan lot menyimpan harga per satuan dasar 4 desimal (§2.14).
+   * Batasnya = Σ qty_in lot pembuka aktif × 0,00005 (galat maksimum round4)
+   * + Rp 0,01 per baris (pembulatan sen).
+   */
+  roundingTolerance: number;
 }
+
+// Galat maksimum nilai baris akibat round4(harga ÷ isi), per satuan dasar.
+const UNIT_COST_ROUNDING = 0.00005;
 
 /**
  * Saldo Awal terpadu (CLAUDE.md §3 "Saldo Awal", §0): satu alur yang
@@ -68,13 +79,11 @@ export class OpeningBalanceService {
     }
 
     return this.dataSource.transaction(async (manager) => {
-      const openingDate = await this.resolveOpeningDate(manager);
-      // Pengecualian bernama satu-satunya (CLAUDE.md §2.9/§3) — dipanggil
-      // eksplisit di sini, tidak pernah lewat JournalPosterService.post().
-      await this.periodLockValidatorService.assertOpeningBalanceDate(
-        openingDate,
-        manager,
-      );
+      // Keputusan 08 Des 2026 (user): saldo awal bertanggal HARI INPUT, bukan
+      // settings.opening_balance_date — jadi tidak perlu lagi pengecualian
+      // tanggal; lewat validator yang sama dengan transaksi lain (§2.9).
+      const openingDate = new Date();
+      await this.periodLockValidatorService.validate(openingDate, manager);
 
       const stockMovements: StockMovement[] = [];
       for (const line of stockLines) {
@@ -99,12 +108,29 @@ export class OpeningBalanceService {
       let totalDebitCents = 0;
       let totalCreditCents = 0;
 
-      const stockValue = roundToCents(
-        stockLines.reduce(
-          (sum, line) => sum + line.qtyBaseUnit * line.unitCost,
-          0,
-        ),
-      );
+      // Nilai Persediaan = nilai rupiah PERSIS per baris (qty × harga yang
+      // diketik, hotfix 08 Des 2026), pola sama Faktur Pembelian — bukan
+      // qtyBaseUnit × unitCost, yang membawa sisa round4(harga ÷ isi) dan
+      // membuat total tidak cocok dengan Excel (mis. 212.796.021 untuk
+      // 828 DUS × 257.000). lineValue diperiksa tetap dalam batas pembulatan
+      // dari qtyBaseUnit × unitCost, jadi lot dan jurnal tidak bisa berbeda
+      // lebih dari sisa pembulatan.
+      let stockValueCents = 0;
+      for (const line of stockLines) {
+        const derived = line.qtyBaseUnit * line.unitCost;
+        if (line.lineValue === undefined) {
+          stockValueCents += Math.round(derived * 100);
+          continue;
+        }
+        const tolerance = line.qtyBaseUnit * UNIT_COST_ROUNDING + 0.01;
+        if (Math.abs(line.lineValue - derived) > tolerance) {
+          throw new BadRequestException(
+            `Nilai baris stok (${line.lineValue}) tidak cocok dengan qty × harga pokok (${roundToCents(derived)}).`,
+          );
+        }
+        stockValueCents += Math.round(line.lineValue * 100);
+      }
+      const stockValue = stockValueCents / 100;
       if (stockValue > 0) {
         const inventoryAccountId =
           await this.accountResolverService.resolveSingleActive(
@@ -249,9 +275,16 @@ export class OpeningBalanceService {
         manager,
       );
 
-    const lotRows: { total: string | null }[] = await manager.query(
-      `SELECT SUM(qty_remaining * unit_cost) AS total FROM stock_cost_lots
-       WHERE source_type = 'OPENING_BALANCE'`,
+    const lotRows: {
+      total: string | null;
+      qty_in: string | null;
+      line_count: string | null;
+    }[] = await manager.query(
+      `SELECT SUM(qty_remaining * unit_cost) AS total,
+              SUM(qty_in) FILTER (WHERE qty_remaining > 0) AS qty_in,
+              COUNT(*) FILTER (WHERE qty_remaining > 0) AS line_count
+         FROM stock_cost_lots
+        WHERE source_type = 'OPENING_BALANCE'`,
     );
     const lotValue = Number(lotRows[0]?.total ?? 0);
 
@@ -274,21 +307,13 @@ export class OpeningBalanceService {
       lotValue,
       ledgerValue,
       difference: Number((lotValue - ledgerValue).toFixed(4)),
+      roundingTolerance: Number(
+        (
+          Number(lotRows[0]?.qty_in ?? 0) * UNIT_COST_ROUNDING +
+          Number(lotRows[0]?.line_count ?? 0) * 0.01
+        ).toFixed(2),
+      ),
     };
-  }
-
-  private async resolveOpeningDate(manager: EntityManager): Promise<Date> {
-    const rows: { value: string }[] = await manager.query(
-      `SELECT value FROM settings WHERE key = 'opening_balance_date'`,
-    );
-    const raw = rows[0]?.value;
-    if (!raw) {
-      throw new BadRequestException(
-        'settings.opening_balance_date belum diisi — tidak bisa memproses saldo awal.',
-      );
-    }
-    const [year, month, day] = raw.split('-').map(Number);
-    return new Date(Date.UTC(year, month - 1, day));
   }
 }
 

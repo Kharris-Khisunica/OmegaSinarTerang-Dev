@@ -32,6 +32,8 @@ export interface ImportedStockLine {
   qtyBaseUnit: number;
   unitCostInput: number;
   unitCost: number;
+  /** qty × harga yang diketik, persis (sen) — nilai jurnal Persediaan. */
+  lineValue: number;
 }
 export interface ImportedPartyLine {
   row: number;
@@ -92,7 +94,7 @@ export class OpeningBalanceImportService {
       'Baris 1 tiap sheet = judul kolom, JANGAN diubah. Baris contoh (baris 2) boleh ditimpa/dihapus.',
       'Sheet boleh dikosongkan kalau tidak ada saldo jenis itu.',
       'Stok: Satuan boleh dikosongkan = satuan terbesar produk. Harga Pokok per satuan yang ditulis di kolom Satuan.',
-      'Gudang stok selalu STORE. Tanggal saldo awal selalu settings.opening_balance_date (tidak diisi di file).',
+      'Gudang stok selalu STORE. Tanggal saldo awal = tanggal input (tidak diisi di file).',
       'File hanya DIBACA sebagai pratinjau — posting baru terjadi setelah tombol Posting di layar ditekan.',
     ].forEach((line) => info.addRow([line]));
     info.getColumn(1).width = 110;
@@ -214,6 +216,8 @@ export class OpeningBalanceImportService {
         qtyBaseUnit: round4(qtyRaw * unit.factor),
         unitCostInput: costRaw,
         unitCost: round4(costRaw / unit.factor),
+        // Nilai rupiah persis seperti di Excel — dipakai jurnal Persediaan.
+        lineValue: Math.round(qtyRaw * costRaw * 100) / 100,
       });
     });
   }

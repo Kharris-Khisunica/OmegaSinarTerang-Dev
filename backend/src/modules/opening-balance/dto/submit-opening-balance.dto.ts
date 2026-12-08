@@ -26,6 +26,18 @@ export class OpeningStockLineDto {
   @IsNumber()
   @Min(0)
   unitCost: number;
+
+  /**
+   * Nilai rupiah PERSIS baris ini (qty × harga yang diketik, sebelum
+   * dikonversi ke satuan dasar) — dipakai untuk jurnal Persediaan supaya
+   * total cocok dengan Excel (hotfix 08 Des 2026). Opsional: kalau kosong,
+   * nilai = qtyBaseUnit × unitCost.
+   */
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  lineValue?: number;
 }
 
 export class OpeningReceivableLineDto {
@@ -56,10 +68,8 @@ export class OpeningPayableLineDto {
   description?: string;
 }
 
-// TIDAK ADA field tanggal di sini dengan sengaja — tanggal saldo awal
-// SELALU dari settings.opening_balance_date (CLAUDE.md §3), tidak boleh
-// dikirim client. Ini yang membuat pengecualian tanggal (PeriodLockValidator
-// §2.9) tetap "satu, bernama", bukan celah untuk tanggal masa depan bebas.
+// TIDAK ADA field tanggal di sini dengan sengaja — saldo awal SELALU
+// bertanggal hari input (keputusan 08 Des 2026), tidak boleh dikirim client.
 export class SubmitOpeningBalanceDto {
   @IsOptional()
   @IsArray()

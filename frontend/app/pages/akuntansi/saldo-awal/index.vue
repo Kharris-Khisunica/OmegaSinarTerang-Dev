@@ -20,7 +20,17 @@ interface VerifyResult {
   lotValue: number
   ledgerValue: number
   difference: number
+  roundingTolerance: number
 }
+
+// Selisih <= batas pembulatan = sisa round4(harga ÷ isi) per satuan dasar,
+// bukan masalah data (jurnal Persediaan memakai nilai rupiah persis Excel).
+const verifyStatus = computed(() => {
+  const v = verifyResult.value
+  if (!v) return null
+  if (v.difference === 0) return 'ok'
+  return Math.abs(v.difference) <= v.roundingTolerance ? 'rounding' : 'mismatch'
+})
 
 const verifyResult = ref<VerifyResult | null>(null)
 const verifyError = ref('')
@@ -46,6 +56,7 @@ interface ImportedStockLine extends Record<string, unknown> {
   qtyBaseUnit: number
   unitCostInput: number
   unitCost: number
+  lineValue: number
 }
 interface ImportedPartyLine extends Record<string, unknown> {
   row: number
@@ -110,7 +121,7 @@ const previewTotals = computed(() => {
   const p = preview.value
   if (!p) return null
   return {
-    stock: p.stockLines.reduce((s, l) => s + l.qtyBaseUnit * l.unitCost, 0),
+    stock: p.stockLines.reduce((s, l) => s + l.lineValue, 0),
     receivable: p.receivableLines.reduce((s, l) => s + l.amount, 0),
     payable: p.payableLines.reduce((s, l) => s + l.amount, 0)
   }
@@ -131,7 +142,7 @@ async function postImport() {
       if (!warehouseId) throw new Error('Gudang STORE default belum ditemukan.')
     }
     await api.post('/opening-balance', {
-      stockLines: p.stockLines.map(l => ({ productId: l.productId, warehouseId, qtyBaseUnit: l.qtyBaseUnit, unitCost: l.unitCost })),
+      stockLines: p.stockLines.map(l => ({ productId: l.productId, warehouseId, qtyBaseUnit: l.qtyBaseUnit, unitCost: l.unitCost, lineValue: l.lineValue })),
       receivableLines: p.receivableLines.map(l => ({ customerId: l.partyId, amount: l.amount, description: l.description })),
       payableLines: p.payableLines.map(l => ({ supplierId: l.partyId, amount: l.amount, description: l.description }))
     })
@@ -150,7 +161,7 @@ const stockColumns: Column<ImportedStockLine>[] = [
   { key: 'productLabel', label: 'Produk' },
   { key: 'qty', label: 'Qty', align: 'right', format: (_v, r) => `${qtyFmt(r.qty)} ${r.unitName}` },
   { key: 'unitCostInput', label: 'Harga Pokok / Satuan', align: 'right', format: v => formatRupiah(v as number, { bare: true }) },
-  { key: 'qtyBaseUnit', label: 'Nilai', align: 'right', format: (_v, r) => formatRupiah(r.qtyBaseUnit * r.unitCost, { bare: true }) }
+  { key: 'qtyBaseUnit', label: 'Nilai', align: 'right', format: (_v, r) => formatRupiah(r.lineValue, { bare: true }) }
 ]
 const partyColumns: Column<ImportedPartyLine>[] = [
   { key: 'row', label: 'Baris', width: '60px' },
@@ -177,12 +188,14 @@ const errorColumns: Column<ImportError>[] = [
     />
     <UAlert
       v-else-if="verifyResult"
-      :color="verifyResult.difference === 0 ? 'success' : 'warning'"
+      :color="verifyStatus === 'mismatch' ? 'warning' : 'success'"
       variant="subtle"
-      :icon="verifyResult.difference === 0 ? 'i-lucide-check-circle-2' : 'i-lucide-alert-triangle'"
-      :title="verifyResult.difference === 0
+      :icon="verifyStatus === 'mismatch' ? 'i-lucide-alert-triangle' : 'i-lucide-check-circle-2'"
+      :title="verifyStatus === 'ok'
         ? 'Saldo awal seimbang'
-        : `Selisih saldo awal: ${formatRupiah(verifyResult.difference)}`"
+        : verifyStatus === 'rounding'
+          ? `Saldo awal seimbang (sisa pembulatan harga pokok ${formatRupiah(verifyResult.difference)})`
+          : `Selisih saldo awal: ${formatRupiah(verifyResult.difference)}`"
       :description="`Nilai lot pembuka ${formatRupiah(verifyResult.lotValue)} vs saldo akun Persediaan ${formatRupiah(verifyResult.ledgerValue)} (sumber: source_type = OPENING_BALANCE).`"
     />
 
