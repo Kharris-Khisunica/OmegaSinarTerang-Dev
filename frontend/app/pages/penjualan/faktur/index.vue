@@ -285,7 +285,7 @@ function resetEntriForm() {
   customerId.value = undefined
   salesChannel.value = 'TOKO'
   salesOrderId.value = undefined
-  salesmanId.value = undefined
+  salesmanId.value = tokoSalesmanId.value
   invoiceDate.value = todayIso()
   termDays.value = 0
   lines.value = []
@@ -375,6 +375,12 @@ function closeEntri() {
 const customerOptions = computed<SelectOption[]>(() =>
   [...customerMap.value.values()].filter(c => c.isActive).map(c => ({ label: `${c.code} - ${c.name}`, value: c.id })))
 const selectedCustomer = computed(() => (customerId.value ? customerMap.value.get(customerId.value) : undefined))
+// Hotfix 08 Des 2026: saluran TOKO memakai salesman ber-kode "TOKO"
+// (seed migration SeedSalesmanToko) sebagai default -- operator tidak perlu
+// memilih salesman untuk penjualan di toko. Tetap bisa diganti manual.
+const tokoSalesmanId = computed<string | undefined>(() =>
+  [...salesmanMap.value.values()].find(s => s.code === 'TOKO' && s.isActive)?.id)
+
 const salesmanOptions = computed<SelectOption[]>(() =>
   [...salesmanMap.value.values()].filter(s => s.isActive).map(s => ({ label: `${s.code} - ${s.name}`, value: s.id })))
 const productOptions = computed<SelectOption[]>(() =>
@@ -448,6 +454,7 @@ watch([customerId, salesChannel], ([cId, channel]) => {
   // -- salesman-nya tetap manual, tidak boleh ikut dikosongkan oleh watcher
   // yang sama.
   if (channel === 'PENGIRIMAN') salesmanId.value = undefined
+  else if (!salesmanId.value) salesmanId.value = tokoSalesmanId.value
   loadSalesOrderOptions(cId, channel)
 })
 
@@ -1227,10 +1234,7 @@ onMounted(async () => {
               class="w-full"
             />
           </UFormField>
-          <UFormField
-            label="Jatuh Tempo"
-            hint="Otomatis: Tgl Faktur + termin."
-          >
+          <UFormField label="Jatuh Tempo">
             <UInput
               :model-value="ddmmyyyy(dueDate)"
               disabled
