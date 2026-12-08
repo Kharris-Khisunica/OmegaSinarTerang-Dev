@@ -230,7 +230,7 @@ describe('JournalPosterService', () => {
     ).rejects.toThrow(/maksimal mundur/i);
   });
 
-  it('sourceType OPENING_BALANCE dengan entryDate masa depan -> ditolak (pengecualian tanggal dicabut 08 Des 2026, saldo awal bertanggal hari input)', async () => {
+  it('sourceType OPENING_BALANCE dengan entryDate masa depan -> TIDAK ditolak (pengecualian bernama satu-satunya, CLAUDE.md §3)', async () => {
     const oneYearAhead = new Date();
     oneYearAhead.setUTCFullYear(oneYearAhead.getUTCFullYear() + 1);
     const dto = balancedDto({
@@ -238,9 +238,12 @@ describe('JournalPosterService', () => {
       entryDate: oneYearAhead,
     });
 
-    await expect(
-      dataSource.transaction((manager) => service.post(dto, manager)),
-    ).rejects.toThrow();
+    const result = await dataSource.transaction((manager) =>
+      service.post(dto, manager),
+    );
+    createdEntryIds.push(result.id);
+
+    expect(result.sourceType).toBe('OPENING_BALANCE');
   });
 
   it('sourceType MANUAL dengan entryDate masa depan tetap ditolak (jalur default tidak ikut melonggar)', async () => {

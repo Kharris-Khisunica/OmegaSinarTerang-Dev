@@ -94,7 +94,8 @@ export class OpeningBalanceImportService {
       'Baris 1 tiap sheet = judul kolom, JANGAN diubah. Baris contoh (baris 2) boleh ditimpa/dihapus.',
       'Sheet boleh dikosongkan kalau tidak ada saldo jenis itu.',
       'Stok: Satuan boleh dikosongkan = satuan terbesar produk. Harga Pokok per satuan yang ditulis di kolom Satuan.',
-      'Gudang stok selalu STORE. Tanggal saldo awal = tanggal input (tidak diisi di file).',
+      'Produk yang sama boleh lebih dari satu baris (satu baris = satu lot). Untuk harga beli berbeda, tulis harga LAMA di baris atas dan harga TERBARU di baris bawah: baris atas dijual lebih dulu (FIFO), batas jual-rugi memakai baris paling bawah.',
+      'Gudang stok selalu STORE. Tanggal saldo awal = settings.opening_balance_date (tidak diisi di file).',
       'File hanya DIBACA sebagai pratinjau — posting baru terjadi setelah tombol Posting di layar ditekan.',
     ].forEach((line) => info.addRow([line]));
     info.getColumn(1).width = 110;

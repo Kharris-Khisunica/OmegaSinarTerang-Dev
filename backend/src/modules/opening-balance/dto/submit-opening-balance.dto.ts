@@ -68,8 +68,10 @@ export class OpeningPayableLineDto {
   description?: string;
 }
 
-// TIDAK ADA field tanggal di sini dengan sengaja — saldo awal SELALU
-// bertanggal hari input (keputusan 08 Des 2026), tidak boleh dikirim client.
+// TIDAK ADA field tanggal di sini dengan sengaja — tanggal saldo awal
+// SELALU dari settings.opening_balance_date (CLAUDE.md §3), tidak boleh
+// dikirim client. Ini yang membuat pengecualian tanggal (PeriodLockValidator
+// §2.9) tetap "satu, bernama", bukan celah untuk tanggal bebas.
 export class SubmitOpeningBalanceDto {
   @IsOptional()
   @IsArray()

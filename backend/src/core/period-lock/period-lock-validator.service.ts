@@ -47,10 +47,45 @@ export class PeriodLockValidatorService {
       );
     }
   }
+
+  /**
+   * Satu-satunya pengecualian tanggal yang diizinkan di seluruh sistem
+   * (CLAUDE.md §3 "Saldo Awal"): saldo awal diinput Hari 36 (29 Agustus)
+   * tapi bertanggal `settings.opening_balance_date` (cut-over, 1 September) —
+   * ada DI DEPAN tanggal input. Dipanggil HANYA oleh OpeningBalanceService,
+   * tidak pernah oleh JournalPosterService.post() — jangan dipakai di luar
+   * itu, atau pengecualian bernama ini diam-diam jadi lubang.
+   */
+  async assertOpeningBalanceDate(
+    date: Date,
+    manager: EntityManager,
+  ): Promise<void> {
+    const rows: { value: string }[] = await manager.query(
+      `SELECT value FROM settings WHERE key = 'opening_balance_date'`,
+    );
+    const configured = rows[0]?.value;
+    if (!configured) {
+      throw new BadRequestException(
+        'settings.opening_balance_date belum diisi — tidak bisa memvalidasi tanggal saldo awal.',
+      );
+    }
+    if (toDateOnlyString(date) !== configured) {
+      throw new BadRequestException(
+        `Tanggal saldo awal harus persis ${configured} (settings.opening_balance_date).`,
+      );
+    }
+  }
 }
 
 function startOfUtcDay(date: Date): Date {
   return new Date(
     Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()),
   );
+}
+
+function toDateOnlyString(date: Date): string {
+  const yyyy = date.getUTCFullYear();
+  const mm = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(date.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
 }

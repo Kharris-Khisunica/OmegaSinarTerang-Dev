@@ -528,7 +528,7 @@ export class StockRecorderService {
     const rows: { unit_cost: string }[] = await runner.query(
       `SELECT unit_cost FROM stock_cost_lots
        WHERE product_id = $1 AND unit_cost > 0
-       ORDER BY lot_date DESC, id DESC
+       ORDER BY lot_date DESC, seq DESC
        LIMIT 1`,
       [productId],
     );
@@ -717,7 +717,7 @@ export class StockRecorderService {
       `SELECT id, lot_date, qty_remaining, unit_cost, supplier_id
        FROM stock_cost_lots
        WHERE product_id = $1 AND warehouse_id = $2 AND qty_remaining > 0${supplierFilter}
-       ORDER BY lot_date ASC, id ASC
+       ORDER BY lot_date ASC, seq ASC
        FOR UPDATE`,
       params,
     );

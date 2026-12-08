@@ -605,7 +605,7 @@ export class PurchaseReturnsService {
     }[] = await this.dataSource.query(
       `SELECT product_id,
               SUM(qty_remaining) AS qty_available,
-              (array_agg(unit_cost ORDER BY lot_date ASC))[1] AS fifo_next_unit_cost
+              (array_agg(unit_cost ORDER BY lot_date ASC, seq ASC))[1] AS fifo_next_unit_cost
        FROM stock_cost_lots
        WHERE warehouse_id = $1 AND supplier_id = $2 AND qty_remaining > 0
        GROUP BY product_id`,

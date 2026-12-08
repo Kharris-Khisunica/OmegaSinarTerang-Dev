@@ -32,13 +32,19 @@ export class JournalPosterService {
     this.validateMinLines(dto.lines);
     this.validateLineSides(dto.lines);
     this.validateBalance(dto.lines);
-    // Tanpa pengecualian sourceType (sejak 08 Des 2026 Saldo Awal bertanggal
-    // hari input, jadi pengecualian tanggal OPENING_BALANCE dicabut).
-    await this.periodLockValidatorService.validate(
-      dto.entryDate,
-      manager,
-      dto.periodLockMaxDaysOverride,
-    );
+    if (dto.sourceType === 'OPENING_BALANCE') {
+      // Pengecualian bernama satu-satunya (CLAUDE.md §3 "Saldo Awal") —
+      // tanggalnya sudah divalidasi OpeningBalanceService lewat
+      // PeriodLockValidatorService.assertOpeningBalanceDate() SEBELUM
+      // memanggil post() ini. Tidak melonggarkan validate() untuk
+      // sourceType lain mana pun.
+    } else {
+      await this.periodLockValidatorService.validate(
+        dto.entryDate,
+        manager,
+        dto.periodLockMaxDaysOverride,
+      );
+    }
     await this.validateAccountsActive(dto.lines, manager);
     await this.validateAccountsPostable(dto.lines, manager);
 

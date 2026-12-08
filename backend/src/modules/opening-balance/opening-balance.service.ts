@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
-import { DataSource } from 'typeorm';
+import { DataSource, EntityManager } from 'typeorm';
 import { AccountResolverService } from '../../core/account-resolver/account-resolver.service';
 import { PostJournalLineDto } from '../../core/journal-poster/dto/post-journal.dto';
 import { JournalPosterService } from '../../core/journal-poster/journal-poster.service';
@@ -79,11 +79,16 @@ export class OpeningBalanceService {
     }
 
     return this.dataSource.transaction(async (manager) => {
-      // Keputusan 08 Des 2026 (user): saldo awal bertanggal HARI INPUT, bukan
-      // settings.opening_balance_date — jadi tidak perlu lagi pengecualian
-      // tanggal; lewat validator yang sama dengan transaksi lain (§2.9).
-      const openingDate = new Date();
-      await this.periodLockValidatorService.validate(openingDate, manager);
+      // Bertanggal settings.opening_balance_date (CLAUDE.md §3). Keputusan
+      // "tanggal input" (08 Des 2026 siang) DICABUT sore harinya: migrasi
+      // transaksi lama mulai 1 Des, jadi saldo awal wajib bertanggal sebelum
+      // transaksi pertama (30 Nov 2026). Pengecualian bernama satu-satunya
+      // (§2.9) — dipanggil eksplisit di sini, tidak lewat JournalPoster.
+      const openingDate = await this.resolveOpeningDate(manager);
+      await this.periodLockValidatorService.assertOpeningBalanceDate(
+        openingDate,
+        manager,
+      );
 
       const stockMovements: StockMovement[] = [];
       for (const line of stockLines) {
@@ -314,6 +319,20 @@ export class OpeningBalanceService {
         ).toFixed(2),
       ),
     };
+  }
+
+  private async resolveOpeningDate(manager: EntityManager): Promise<Date> {
+    const rows: { value: string }[] = await manager.query(
+      `SELECT value FROM settings WHERE key = 'opening_balance_date'`,
+    );
+    const raw = rows[0]?.value;
+    if (!raw) {
+      throw new BadRequestException(
+        'settings.opening_balance_date belum diisi — tidak bisa memproses saldo awal.',
+      );
+    }
+    const [year, month, day] = raw.split('-').map(Number);
+    return new Date(Date.UTC(year, month - 1, day));
   }
 }
 
