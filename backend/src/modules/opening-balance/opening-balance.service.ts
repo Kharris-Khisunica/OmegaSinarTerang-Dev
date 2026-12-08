@@ -259,7 +259,13 @@ export class OpeningBalanceService {
       `SELECT SUM(debit_amount - credit_amount) AS total
        FROM journal_entry_lines jel
        JOIN journal_entries je ON je.id = jel.journal_entry_id
-       WHERE je.source_type = 'OPENING_BALANCE' AND jel.account_id = $1`,
+       WHERE je.source_type = 'OPENING_BALANCE' AND jel.account_id = $1
+         -- Saldo awal yang sudah dibatalkan (scripts/void-opening-balance,
+         -- hotfix 08 Des 2026) tidak dihitung: lotnya sudah nol (reverseIn),
+         -- jadi jurnalnya juga harus keluar — kalau tidak, muncul selisih
+         -- palsu sebesar nilai persediaan yang dibatalkan.
+         AND NOT EXISTS (SELECT 1 FROM journal_entries r
+                          WHERE r.reversed_entry_id = je.id)`,
       [inventoryAccountId],
     );
     const ledgerValue = Number(ledgerRows[0]?.total ?? 0);
