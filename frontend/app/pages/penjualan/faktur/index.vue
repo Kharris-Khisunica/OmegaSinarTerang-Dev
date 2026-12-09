@@ -42,6 +42,7 @@ interface EditInvoiceDetail {
   salesOrderId: string | null
   salesmanId: string
   termDays: number
+  invoiceDiscountAmount: string
   printStatus: PrintStatus
   revisionNumber: number
   lines: EditInvoiceLine[]
@@ -263,6 +264,9 @@ const salesOrderId = ref<string | undefined>(undefined)
 const salesmanId = ref<string | undefined>(undefined)
 const invoiceDate = ref(todayIso())
 const termDays = ref<number>(0)
+// Diskon faktur RUPIAH (dihidupkan lagi 9 Des 2026) -- potongan harga atas
+// faktur tanpa barang kembali. Diskon baris & persen tetap tidak ada.
+const invoiceDiscountAmount = ref<number | undefined>(undefined)
 const lines = ref<LineRow[]>([])
 
 const draftKey = computed(() =>
@@ -276,6 +280,7 @@ const draftData = computed(() => ({
   salesmanId: salesmanId.value,
   invoiceDate: invoiceDate.value,
   termDays: termDays.value,
+  invoiceDiscountAmount: invoiceDiscountAmount.value,
   lines: lines.value
 }))
 let entriSnapshot = JSON.stringify(draftData.value)
@@ -288,6 +293,7 @@ function resetEntriForm() {
   salesmanId.value = tokoSalesmanId.value
   invoiceDate.value = todayIso()
   termDays.value = 0
+  invoiceDiscountAmount.value = undefined
   lines.value = []
   entriSnapshot = JSON.stringify(draftData.value)
 }
@@ -336,6 +342,7 @@ async function openEdit(id: string) {
     salesmanId.value = detail.salesmanId
     invoiceDate.value = detail.invoiceDate
     termDays.value = detail.termDays
+    invoiceDiscountAmount.value = Number(detail.invoiceDiscountAmount) || undefined
     lines.value = detail.lines.map(l => ({
       productId: l.productId,
       unitId: l.unitId,
@@ -361,6 +368,7 @@ function restoreDraft(d: unknown) {
   salesmanId.value = draft.salesmanId
   invoiceDate.value = draft.invoiceDate
   termDays.value = draft.termDays
+  invoiceDiscountAmount.value = draft.invoiceDiscountAmount
   lines.value = draft.lines
 }
 function closeEntri() {
@@ -621,7 +629,7 @@ const calc = computed(() => calculateSalesInvoice({
     discountAmount: undefined
   })),
   invoiceDiscountPercent: undefined,
-  invoiceDiscountAmount: undefined,
+  invoiceDiscountAmount: invoiceDiscountAmount.value,
   companyIsPkp,
   taxRatePercent: taxRatePercent.value
 }))
@@ -762,14 +770,13 @@ function validate(): string | null {
   // -- baris hasil salinan SO harus diberi harga dulu di sini.
   const noPrice = lines.value.findIndex(l => !((l.unitPrice ?? 0) > 0))
   if (noPrice !== -1) return `Baris ${noPrice + 1}: harga belum diisi.`
+  if ((invoiceDiscountAmount.value ?? 0) > calc.value.subtotal) return 'Diskon faktur tidak boleh melebihi subtotal.'
   return null
 }
 
-// Diskon penjualan DI-DROP (paket R5, FP3) -- tidak ada lagi field diskon di
-// form, jadi payload TIDAK PERNAH mengirim invoiceDiscountPercent/Amount atau
-// discountPercent/Amount per baris sama sekali (bukan mengirim 0 eksplisit).
-// Backend (CreateSalesInvoiceDto) menerima ini sebagai "tidak dikirim", sama
-// artinya dengan 0.
+// Diskon BARIS & diskon faktur PERSEN DI-DROP (paket R5, FP3) -- payload
+// tidak pernah mengirimnya. Diskon faktur RUPIAH dikirim (dihidupkan lagi
+// 9 Des 2026); kosong = tidak dikirim = 0.
 function buildPayload(): Record<string, unknown> {
   return {
     customerId: customerId.value,
@@ -778,6 +785,7 @@ function buildPayload(): Record<string, unknown> {
     salesmanId: salesmanId.value,
     invoiceDate: invoiceDate.value,
     termDays: termDays.value || 0,
+    invoiceDiscountAmount: invoiceDiscountAmount.value || undefined,
     lines: lines.value.map(l => ({
       productId: l.productId,
       unitId: l.unitId,
@@ -1298,11 +1306,21 @@ onMounted(async () => {
       </template>
 
       <template #totals>
+        <div class="flex items-center justify-end gap-2 mb-1.5">
+          <span class="text-sm text-muted">Diskon Faktur (Rp)</span>
+          <MoneyInput
+            v-model="invoiceDiscountAmount"
+            placeholder="0"
+            :min="0"
+            class="w-48"
+          />
+        </div>
         <TotalsBar
           :items="[
             { label: 'Item', value: String(lines.length) },
             { label: 'Qty', value: qtyFmt(lines.reduce((s, l) => s + (l.qtyInput ?? 0), 0)) },
             { label: 'Subtotal', value: rupiah(calc.subtotal, { bare: true }) },
+            ...(calc.invoiceDiscountAmount > 0 ? [{ label: 'Diskon Faktur', value: rupiah(calc.invoiceDiscountAmount, { bare: true }) }] : []),
             { label: 'PPN Keluaran', value: rupiah(calc.outputVatAmount, { bare: true }) },
             { label: 'Total', value: rupiah(calc.totalAmount, { bare: true }), emphasize: true }
           ]"

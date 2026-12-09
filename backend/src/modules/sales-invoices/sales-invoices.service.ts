@@ -1316,9 +1316,10 @@ export class SalesInvoicesService {
   // faktur BARU wajib 0 atau tidak dikirim sama sekali. Cek header DAN
   // setiap baris di SATU tempat sebelum kalkulasi apa pun dimulai.
   private assertSalesDiscountDropped(dto: CreateSalesInvoiceDto): void {
+    // invoiceDiscountAmount (rupiah) SENGAJA tidak ada di sini — dihidupkan
+    // lagi 9 Des 2026. Persen faktur & diskon baris tetap di-drop (R5/FP3).
     const values = [
       dto.invoiceDiscountPercent,
-      dto.invoiceDiscountAmount,
       ...dto.lines.flatMap((line) => [
         line.discountPercent,
         line.discountAmount,
@@ -1425,7 +1426,16 @@ export class SalesInvoicesService {
       }
       const costBasisPerInputUnit =
         (costBasisPerBaseUnit * ctx.qtyBaseUnit) / ctx.dto.qtyInput;
-      const netUnitPrice = fromCents(lineNetCents[i]) / ctx.dto.qtyInput;
+      // §2.17: dibandingkan dengan harga bersih SETELAH diskon — termasuk
+      // diskon faktur, dibagi pro-rata nilai baris (hanya untuk pemeriksaan
+      // ini, tidak disimpan). Tanpa ini diskon faktur jadi jalan memutari
+      // batas jual-rugi.
+      const lineNetAfterInvoiceDiscountCents =
+        subtotalCents > 0
+          ? lineNetCents[i] * (1 - invoiceDiscountCents / subtotalCents)
+          : lineNetCents[i];
+      const netUnitPrice =
+        fromCents(lineNetAfterInvoiceDiscountCents) / ctx.dto.qtyInput;
       if (netUnitPrice < costBasisPerInputUnit) {
         violations.push({
           productId: ctx.product.id,

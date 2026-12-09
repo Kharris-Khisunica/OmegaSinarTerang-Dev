@@ -569,7 +569,7 @@ describe('SalesInvoicesService', () => {
     expect(Number(discountAccountRows[0].count)).toBe(0);
   });
 
-  it('diskon penjualan (header maupun baris) dikirim dengan nilai != 0 -> ditolak 400 pesan Indonesia (diskon DI-DROP, paket R5)', async () => {
+  it('diskon faktur PERSEN dan diskon BARIS dikirim dengan nilai != 0 -> ditolak 400 pesan Indonesia (tetap DI-DROP, paket R5)', async () => {
     const customerId = await createTestCustomer(false);
     const salesmanId = await createTestSalesman();
     const productId = await createTestProduct('Produk Diskon Ditolak');
@@ -588,14 +588,6 @@ describe('SalesInvoicesService', () => {
     } as const;
     const expectedMessage =
       /Diskon penjualan sudah tidak dipakai — masukkan harga bersih langsung di kolom Harga\./;
-
-    await expect(
-      service.create(
-        { ...baseDto, invoiceDiscountAmount: 5000, lines: [baseLine] },
-        masterUser,
-        undefined,
-      ),
-    ).rejects.toThrow(expectedMessage);
 
     await expect(
       service.create(
@@ -641,6 +633,104 @@ describe('SalesInvoicesService', () => {
     );
     createdInvoiceIds.push(okResult.salesInvoice.id);
     expect(Number(okResult.salesInvoice.totalAmount)).toBe(10000);
+  });
+
+  it('diskon faktur RUPIAH (dihidupkan lagi 9 Des 2026) -> total berkurang, jurnal bruto: Piutang (D) total + Diskon Penjualan (D) diskon = Pendapatan (K) kotor; melebihi subtotal -> ditolak', async () => {
+    const customerId = await createTestCustomer(false);
+    const salesmanId = await createTestSalesman();
+    const productId = await createTestProduct('Produk Diskon Faktur');
+    const dto: CreateSalesInvoiceDto = {
+      customerId,
+      salesChannel: SalesChannel.TOKO,
+      salesmanId,
+      invoiceDate: daysAgoIso(0),
+      termDays: 0,
+      invoiceDiscountAmount: 15000,
+      lines: [{ productId, unitId: pcsUnitId, qtyInput: 4, unitPrice: 25000 }],
+    };
+
+    const result = await service.create(dto, masterUser, undefined);
+    createdInvoiceIds.push(result.salesInvoice.id);
+    expect(Number(result.salesInvoice.subtotal)).toBe(100000);
+    expect(Number(result.salesInvoice.invoiceDiscountAmount)).toBe(15000);
+    expect(Number(result.salesInvoice.totalAmount)).toBe(85000);
+
+    const rows: {
+      debit_amount: string;
+      credit_amount: string;
+      is_sales_discount_account: boolean;
+      is_receivable_account: boolean;
+      is_revenue: boolean;
+    }[] = await dataSource.query(
+      `SELECT jel.debit_amount, jel.credit_amount, coa.is_sales_discount_account,
+              coa.is_receivable_account, coa.account_type = 'INCOME' AS is_revenue
+         FROM journal_entry_lines jel
+         JOIN chart_of_accounts coa ON coa.id = jel.account_id
+        WHERE jel.journal_entry_id = $1`,
+      [result.journalEntry.id],
+    );
+    const discount = rows.find((r) => r.is_sales_discount_account);
+    const receivable = rows.find((r) => r.is_receivable_account);
+    expect(Number(discount?.debit_amount)).toBe(15000);
+    expect(Number(receivable?.debit_amount)).toBe(85000);
+    const revenueCredit = rows
+      .filter((r) => r.is_revenue && !r.is_sales_discount_account)
+      .reduce((sum, r) => sum + Number(r.credit_amount), 0);
+    expect(revenueCredit).toBe(100000);
+    const totalDebit = rows.reduce((sum, r) => sum + Number(r.debit_amount), 0);
+    const totalCredit = rows.reduce(
+      (sum, r) => sum + Number(r.credit_amount),
+      0,
+    );
+    expect(totalDebit).toBeCloseTo(totalCredit, 2);
+
+    await expect(
+      service.create(
+        { ...dto, invoiceDiscountAmount: 100001 },
+        masterUser,
+        undefined,
+      ),
+    ).rejects.toThrow(/tidak boleh melebihi subtotal/);
+  });
+
+  it('diskon faktur rupiah yang membuat harga bersih di bawah harga pokok -> 412 SELL_BELOW_COST (diskon faktur tidak bisa memutari §2.17)', async () => {
+    const customerId = await createTestCustomer(false);
+    const salesmanId = await createTestSalesman();
+    const productId = await createTestProduct('Produk Diskon Rugi');
+    await seedPurchaseLot(productId, 100, 10000, daysAgoIso(10));
+
+    const base: CreateSalesInvoiceDto = {
+      customerId,
+      salesChannel: SalesChannel.TOKO,
+      salesmanId,
+      invoiceDate: daysAgoIso(0),
+      termDays: 0,
+      // 10 x 11.000 = 110.000, harga pokok 10.000/pcs.
+      lines: [{ productId, unitId: pcsUnitId, qtyInput: 10, unitPrice: 11000 }],
+    };
+
+    // Diskon 5.000 -> bersih 10.500/pcs, masih di atas harga pokok.
+    const ok = await service.create(
+      { ...base, invoiceDiscountAmount: 5000 },
+      masterUser,
+      undefined,
+    );
+    createdInvoiceIds.push(ok.salesInvoice.id);
+    expect(Number(ok.salesInvoice.totalAmount)).toBe(105000);
+
+    // Diskon 20.000 -> bersih 9.000/pcs, di bawah harga pokok -> wajib
+    // persetujuan; setelah disetujui tersimpan.
+    const approved = await unlockAndRetry(
+      (authorizationRequestId) =>
+        service.create(
+          { ...base, invoiceDiscountAmount: 20000 },
+          masterUser,
+          authorizationRequestId,
+        ),
+      masterUser,
+    );
+    createdInvoiceIds.push(approved.salesInvoice.id);
+    expect(Number(approved.salesInvoice.totalAmount)).toBe(90000);
   });
 
   it('faktur LAMA yang sudah terlanjur punya diskon (data pra-R5) tetap terbaca apa adanya lewat findOne()', async () => {

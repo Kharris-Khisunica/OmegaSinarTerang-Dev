@@ -28,6 +28,8 @@ interface InvoiceDetail {
   salesmanId: string
   termDays: number
   dueDate: string
+  subtotal: string
+  invoiceDiscountAmount: string
   totalAmount: string
   postingStatus: 'POSTED' | 'VOIDED'
   printStatus: 'NOT_PRINTED' | 'PRINTED' | 'PRINT_CANCELLED'
@@ -312,6 +314,16 @@ async function triggerPrint() {
               </div>
             </div>
             <div class="text-right">
+              <template v-if="Number(invoice.invoiceDiscountAmount) > 0">
+                <div>
+                  SUBTOTAL :
+                  <span class="ml-2">{{ rupiah(Number(invoice.subtotal), { bare: true }) }}</span>
+                </div>
+                <div>
+                  DISKON :
+                  <span class="ml-2">-{{ rupiah(Number(invoice.invoiceDiscountAmount), { bare: true }) }}</span>
+                </div>
+              </template>
               <div>
                 GRAND TOTAL :
                 <span class="font-bold underline decoration-double ml-2">{{ rupiah(Number(invoice.totalAmount), { bare: true }) }}</span>

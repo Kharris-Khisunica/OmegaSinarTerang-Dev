@@ -3,13 +3,12 @@
 // kebenaran (POST /sales-invoices akan menghitung ulang persis rumus yang
 // sama); util ini murni cermin baca, bukan pengganti.
 //
-// Diskon penjualan DI-DROP (docs/RENCANA_REVISI_TESTING_KLIEN.md §2B A1,
-// paket R5 FP3) — harga sudah diketik bebas per pelanggan (CLAUDE.md §3),
-// jadi diskon jadi jalur kedua untuk hal yang sama. subtotal = jumlah baris
-// APA ADANYA, tidak ada pengurangan diskon sama sekali. `discountPercent`/
-// `discountAmount` TETAP ada di tipe input (bentuk fungsi dipertahankan
-// supaya tidak ada pemanggil yang pecah) tapi SENGAJA tidak pernah dibaca —
-// backend sendiri sudah menolak nilai != 0 di DTO (paket R5 BE).
+// Diskon BARIS dan diskon faktur PERSEN DI-DROP (docs/RENCANA_REVISI_TESTING_
+// KLIEN.md §2B A1, paket R5 FP3) — `discountPercent`/`discountAmount` baris
+// dan `invoiceDiscountPercent` TETAP ada di tipe input tapi SENGAJA tidak
+// dibaca (backend menolak nilai != 0). Diskon faktur RUPIAH
+// (`invoiceDiscountAmount`) dihidupkan lagi 9 Des 2026: dikurangkan dari
+// subtotal sebelum PPN, persis rumus backend (CLAUDE.md §4).
 //
 // SENGAJA lebih sederhana dari purchaseInvoiceCalc.ts:
 // - Tidak ada alokasi pro-rata diskon faktur ke tiap baris (itu kebutuhan
@@ -66,12 +65,17 @@ export function calculateSalesInvoice(input: SalesInvoiceCalcInput): SalesInvoic
     subtotalCents += grossC
   }
 
+  const invoiceDiscountCents = Math.min(
+    toCents(input.invoiceDiscountAmount ?? 0),
+    subtotalCents
+  )
+
   const rate = input.taxRatePercent
   const outputVatCents = (!input.companyIsPkp || !rate)
     ? 0
-    : Math.round((subtotalCents * rate) / 100)
+    : Math.round(((subtotalCents - invoiceDiscountCents) * rate) / 100)
 
-  const totalAmountCents = subtotalCents + outputVatCents
+  const totalAmountCents = subtotalCents - invoiceDiscountCents + outputVatCents
 
   return {
     lines: input.lines.map((_, i) => ({
@@ -81,7 +85,7 @@ export function calculateSalesInvoice(input: SalesInvoiceCalcInput): SalesInvoic
     })),
     subtotal: fromCents(subtotalCents),
     lineDiscountTotal: 0,
-    invoiceDiscountAmount: 0,
+    invoiceDiscountAmount: fromCents(invoiceDiscountCents),
     outputVatAmount: fromCents(outputVatCents),
     totalAmount: fromCents(totalAmountCents)
   }

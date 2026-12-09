@@ -63,10 +63,13 @@ export class CreateSalesInvoiceDto {
   @Equals(0, { message: SALES_DISCOUNT_DROPPED_MESSAGE })
   invoiceDiscountPercent?: number;
 
+  // Diskon faktur RUPIAH dihidupkan lagi 9 Des 2026 (keputusan user) —
+  // potongan harga atas faktur tanpa barang kembali. Persen & diskon baris
+  // tetap di-drop.
   @IsOptional()
   @Type(() => Number)
   @IsNumber()
-  @Equals(0, { message: SALES_DISCOUNT_DROPPED_MESSAGE })
+  @Min(0)
   invoiceDiscountAmount?: number;
 
   @IsArray()
