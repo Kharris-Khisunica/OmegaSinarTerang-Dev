@@ -17,6 +17,7 @@ import { CreateOperationalExpenseBatchDto } from './dto/create-operational-expen
 import { CreateOperationalExpenseLineDto } from './dto/create-operational-expense-line.dto';
 import { OperationalExpenseQueryDto } from './dto/operational-expense-query.dto';
 import { ReviewOperationalExpenseDocumentDto } from './dto/review-operational-expense-document.dto';
+import { UpdateOperationalExpenseDocumentDto } from './dto/update-operational-expense-document.dto';
 import { UpdateOperationalExpenseLineDto } from './dto/update-operational-expense-line.dto';
 import { VoidOperationalExpenseLineDto } from './dto/void-operational-expense-line.dto';
 import { OperationalExpensesService } from './operational-expenses.service';
@@ -116,6 +117,26 @@ export class OperationalExpensesController {
     @Req() req: RequestWithUser,
   ) {
     return this.operationalExpensesService.updateLine(lineId, dto, req.user);
+  }
+
+  // Edit SATU bukti sekaligus (9 Des 2026) — tanggal, akun kas, ubah baris,
+  // tambah baris; selama review_status BUKAN DISETUJUI. Header
+  // x-authorization-request-id -> CASH_OUTFLOW (sama seperti createBatch()).
+  @Roles(Role.MASTER, Role.OPERATOR)
+  @Audit('UPDATE', 'operational_expenses')
+  @Patch(':id')
+  updateDocument(
+    @Param('id') id: string,
+    @Body() dto: UpdateOperationalExpenseDocumentDto,
+    @Req() req: RequestWithUser,
+  ) {
+    const headerId = req.headers['x-authorization-request-id'];
+    return this.operationalExpensesService.updateDocument(
+      id,
+      dto,
+      req.user,
+      Array.isArray(headerId) ? headerId[0] : headerId,
+    );
   }
 
   // Approval setelah-fakta (Hari 32A tugas 5) — SUPERVISOR sengaja masuk

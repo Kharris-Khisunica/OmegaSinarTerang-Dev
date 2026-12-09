@@ -1184,4 +1184,322 @@ describe('OperationalExpensesService', () => {
       );
     });
   });
+
+  describe('updateDocument (edit satu bukti)', () => {
+    // Tanggal Desember sudah dipakai test lain (satu bukti per hari), jadi
+    // test ini memakai hari ke-10..14 BULAN LALU dengan backdate_max_days
+    // dinaikkan sementara — override 7 hari modul ini ikut longgar
+    // (PeriodLockValidatorService: max(override, setting)).
+    let originalBackdate: string | null = null;
+
+    function previousMonthDay(day: number): string {
+      const now = new Date();
+      const d = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, day),
+      );
+      return d.toISOString().slice(0, 10);
+    }
+
+    beforeAll(async () => {
+      const rows: { value: string }[] = await dataSource.query(
+        `SELECT value FROM settings WHERE key = 'backdate_max_days'`,
+      );
+      originalBackdate = rows[0]?.value ?? null;
+      await dataSource.query(
+        `UPDATE settings SET value = '70' WHERE key = 'backdate_max_days'`,
+      );
+    });
+
+    afterAll(async () => {
+      if (originalBackdate !== null) {
+        await dataSource.query(
+          `UPDATE settings SET value = $1 WHERE key = 'backdate_max_days'`,
+          [originalBackdate],
+        );
+      }
+    });
+
+    async function createDoc(expenseDate: string, amounts: number[]) {
+      const result = await service.createBatch(
+        {
+          expenseDate,
+          cashAccountId: unflaggedCashAccountId,
+          lines: amounts.map((amount, i) => ({
+            expenseAccountId,
+            amount,
+            description: `Baris ${i + 1}`,
+          })),
+        },
+        operatorUser,
+        undefined,
+      );
+      createdDocumentIds.push(result.document.id);
+      result.lines.forEach((l) => createdLineIds.push(l.id));
+      return result;
+    }
+
+    async function activeEntryDate(lineId: string): Promise<string> {
+      const entry = await journalPosterService.findActiveEntry(
+        'OPERATIONAL_EXPENSE',
+        lineId,
+        dataSource.manager,
+      );
+      const rows: { entry_date: string }[] = await dataSource.query(
+        `SELECT entry_date::text AS entry_date FROM journal_entries WHERE id = $1`,
+        [entry!.id],
+      );
+      return rows[0].entry_date;
+    }
+
+    async function cashBalanceOfDoc(documentId: string): Promise<number> {
+      const rows: { balance: string | null }[] = await dataSource.query(
+        `SELECT SUM(jel.debit_amount - jel.credit_amount) AS balance
+           FROM journal_entry_lines jel
+           JOIN journal_entries je ON je.id = jel.journal_entry_id
+          WHERE jel.account_id = $2
+            AND (
+              (je.source_type = 'OPERATIONAL_EXPENSE' AND je.source_id IN (
+                 SELECT id FROM operational_expense_lines WHERE document_id = $1))
+              OR je.reversed_entry_id IN (
+                 SELECT id FROM journal_entries WHERE source_type = 'OPERATIONAL_EXPENSE'
+                    AND source_id IN (SELECT id FROM operational_expense_lines WHERE document_id = $1))
+            )`,
+        [documentId, unflaggedCashAccountId],
+      );
+      return Number(rows[0]?.balance ?? 0);
+    }
+
+    it('ubah nominal + tambah baris + pindah tanggal: nomor tetap, semua baris diposting ulang di tanggal baru, kas = total baru', async () => {
+      const created = await createDoc(previousMonthDay(11), [10000, 20000]);
+      const [line1, line2] = created.lines;
+
+      const updated = await service.updateDocument(
+        created.document.id,
+        {
+          expenseDate: previousMonthDay(10),
+          cashAccountId: unflaggedCashAccountId,
+          lines: [
+            {
+              id: line1.id,
+              expenseAccountId,
+              amount: 15000,
+              description: 'Baris 1 dikoreksi',
+            },
+            {
+              id: line2.id,
+              expenseAccountId,
+              amount: 20000,
+              description: 'Baris 2',
+            },
+            { expenseAccountId, amount: 5000, description: 'Baris baru' },
+          ],
+        },
+        operatorUser,
+        undefined,
+      );
+      updated.lines.forEach((l) => {
+        if (!createdLineIds.includes(l.id)) createdLineIds.push(l.id);
+      });
+
+      expect(updated.documentNumber).toBe(created.document.documentNumber);
+      expect(updated.expenseDate).toBe(previousMonthDay(10));
+      expect(updated.totalAmount).toBe(40000);
+      expect(updated.lines).toHaveLength(3);
+      const newLine = updated.lines.find((l) => l.description === 'Baris baru');
+      expect(newLine?.lineOrder).toBe(3);
+
+      for (const l of updated.lines) {
+        expect(await activeEntryDate(l.id)).toBe(previousMonthDay(10));
+      }
+      expect(await cashBalanceOfDoc(created.document.id)).toBeCloseTo(
+        -40000,
+        2,
+      );
+
+      // Tanggal tujuan yang sudah punya bukti lain -> ditolak, tidak berubah.
+      const other = await createDoc(previousMonthDay(11), [1000]);
+      await expect(
+        service.updateDocument(
+          created.document.id,
+          {
+            expenseDate: previousMonthDay(11),
+            cashAccountId: unflaggedCashAccountId,
+            lines: updated.lines.map((l) => ({
+              id: l.id,
+              expenseAccountId: l.expenseAccountId,
+              amount: Number(l.amount),
+              description: l.description ?? undefined,
+            })),
+          },
+          operatorUser,
+          undefined,
+        ),
+      ).rejects.toThrow(
+        new RegExp(`sudah punya bukti ${other.document.documentNumber}`),
+      );
+    });
+
+    it('ditolak: baris aktif tidak ikut dikirim, pindah bulan, dan bukti DISETUJUI; tanpa perubahan -> tidak ada jurnal baru', async () => {
+      const created = await createDoc(previousMonthDay(12), [30000, 40000]);
+      const [line1, line2] = created.lines;
+      const full = (amount1: number) => [
+        {
+          id: line1.id,
+          expenseAccountId,
+          amount: amount1,
+          description: 'Baris 1',
+        },
+        {
+          id: line2.id,
+          expenseAccountId,
+          amount: 40000,
+          description: 'Baris 2',
+        },
+      ];
+
+      await expect(
+        service.updateDocument(
+          created.document.id,
+          {
+            expenseDate: previousMonthDay(12),
+            cashAccountId: unflaggedCashAccountId,
+            lines: [full(30000)[0]],
+          },
+          operatorUser,
+          undefined,
+        ),
+      ).rejects.toThrow(/Semua baris aktif wajib ikut disimpan/);
+
+      await expect(
+        service.updateDocument(
+          created.document.id,
+          {
+            expenseDate: isoTodayMinus(0),
+            cashAccountId: unflaggedCashAccountId,
+            lines: full(30000),
+          },
+          operatorUser,
+          undefined,
+        ),
+      ).rejects.toThrow(/bulan yang sama/);
+
+      const countEntries = async (): Promise<number> => {
+        const rows: { count: number }[] = await dataSource.query(
+          `SELECT COUNT(*)::int AS count FROM journal_entries
+            WHERE source_type = 'OPERATIONAL_EXPENSE' AND source_id = ANY($1)`,
+          [[line1.id, line2.id]],
+        );
+        return rows[0].count;
+      };
+      const before = await countEntries();
+      await service.updateDocument(
+        created.document.id,
+        {
+          expenseDate: previousMonthDay(12),
+          cashAccountId: unflaggedCashAccountId,
+          lines: full(30000),
+        },
+        operatorUser,
+        undefined,
+      );
+      expect(await countEntries()).toBe(before);
+
+      await service.review(
+        created.document.id,
+        { reviewStatus: OperationalExpenseDocumentReviewStatus.DISETUJUI },
+        supervisorUser,
+      );
+      await expect(
+        service.updateDocument(
+          created.document.id,
+          {
+            expenseDate: previousMonthDay(12),
+            cashAccountId: unflaggedCashAccountId,
+            lines: full(35000),
+          },
+          operatorUser,
+          undefined,
+        ),
+      ).rejects.toThrow(/sudah disetujui supervisor/);
+    });
+
+    it('Kasbon yang sudah dilunasi: nominal diturunkan di bawah pelunasan -> ditolak', async () => {
+      const code = `UJI-ED-${Date.now()}`;
+      const workerRows: { id: string }[] = await dataSource.query(
+        `INSERT INTO workers (code, name, is_active) VALUES ($1, $2, true) RETURNING id`,
+        [code, `Pekerja ${code}`],
+      );
+      const worker = workerRows[0].id;
+      createdWorkerIds.push(worker);
+
+      const result = await service.createBatch(
+        {
+          expenseDate: previousMonthDay(14),
+          cashAccountId: unflaggedCashAccountId,
+          lines: [
+            {
+              expenseAccountId: employeeReceivableAccountId,
+              amount: 300000,
+              workerId: worker,
+            },
+          ],
+        },
+        masterUser,
+        undefined,
+      );
+      createdDocumentIds.push(result.document.id);
+      createdLineIds.push(result.lines[0].id);
+
+      const { repayment } = await kasbonService.create(
+        {
+          repaymentDate: isoTodayMinus(0),
+          workerId: worker,
+          cashAccountId: unflaggedCashAccountId,
+          amount: 200000,
+        },
+        operatorUser,
+      );
+      createdRepaymentIds.push(repayment.id);
+
+      await expect(
+        service.updateDocument(
+          result.document.id,
+          {
+            expenseDate: previousMonthDay(14),
+            cashAccountId: unflaggedCashAccountId,
+            lines: [
+              {
+                id: result.lines[0].id,
+                expenseAccountId: employeeReceivableAccountId,
+                amount: 150000,
+                workerId: worker,
+              },
+            ],
+          },
+          masterUser,
+          undefined,
+        ),
+      ).rejects.toThrow(/sudah dilunasi melebihi nilai baru/);
+
+      // Masih di atas pelunasan -> boleh.
+      const ok = await service.updateDocument(
+        result.document.id,
+        {
+          expenseDate: previousMonthDay(14),
+          cashAccountId: unflaggedCashAccountId,
+          lines: [
+            {
+              id: result.lines[0].id,
+              expenseAccountId: employeeReceivableAccountId,
+              amount: 250000,
+              workerId: worker,
+            },
+          ],
+        },
+        masterUser,
+        undefined,
+      );
+      expect(ok.totalAmount).toBe(250000);
+    });
+  });
 });

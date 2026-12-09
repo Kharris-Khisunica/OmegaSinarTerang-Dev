@@ -352,6 +352,8 @@ async function submitEditLine() {
 // memori dulu (`lines`), satu kali POST /operational-expenses/batch saat
 // Simpan (pola sama Faktur Pembelian: `lines` cuma di client sampai submit).
 interface LineDraft {
+  // Terisi hanya di mode Ubah Bukti untuk baris yang sudah tersimpan.
+  id?: string
   expenseAccountId: string | undefined
   amount: number | undefined
   description: string
@@ -366,6 +368,10 @@ function blankLineDraft(): LineDraft {
 
 const entriOpen = ref(false)
 const entriDirty = ref(false)
+// Mode Ubah Bukti (PATCH /operational-expenses/:id): id bukti yang diedit,
+// null = entri baru. Draf sessionStorage hanya untuk entri baru.
+const editingDocId = ref<string | null>(null)
+const editingDocNumber = ref('')
 const expenseDate = ref(new Date().toISOString().slice(0, 10))
 const cashAccountId = ref<string | undefined>(undefined)
 const lines = ref<LineDraft[]>([])
@@ -375,6 +381,8 @@ const draftData = computed(() => ({ expenseDate: expenseDate.value, cashAccountI
 const documentModalRef = ref<{ clearDraft: () => void, forceClose: () => void } | null>(null)
 
 function resetEntriForm() {
+  editingDocId.value = null
+  editingDocNumber.value = ''
   expenseDate.value = new Date().toISOString().slice(0, 10)
   cashAccountId.value = cashAccounts.value.find(a => a.code === KAS_KECIL_CODE)?.id
   lines.value = []
@@ -384,6 +392,32 @@ function openEntri() {
   resetEntriForm()
   bannerError.value = ''
   cancelledNotice.value = false
+  entriOpen.value = true
+}
+// Ubah SATU bukti sekaligus -- form entri yang sama, terisi baris aktif.
+// Baris lama tidak bisa dihapus di sini (VOID per baris, §2.13).
+function openEditDocument() {
+  if (!detail.value) return
+  resetEntriForm()
+  editingDocId.value = detail.value.id
+  editingDocNumber.value = detail.value.documentNumber
+  expenseDate.value = detail.value.expenseDate
+  cashAccountId.value = detail.value.cashAccountId
+  lines.value = detail.value.lines
+    .filter(l => l.postingStatus === 'POSTED')
+    .map(l => ({
+      id: l.id,
+      expenseAccountId: l.expenseAccountId,
+      amount: Number(l.amount),
+      description: l.description ?? '',
+      referenceNumber: l.referenceNumber ?? '',
+      workerId: l.workerId ?? undefined,
+      vehicleId: l.vehicleId ?? undefined,
+      kind: l.expenseAccountId === kasbonAccount.value?.id ? 'KASBON' : 'BIAYA'
+    }))
+  bannerError.value = ''
+  cancelledNotice.value = false
+  detailOpen.value = false
   entriOpen.value = true
 }
 function restoreDraft(d: unknown) {
@@ -423,6 +457,10 @@ function openLineEditSelected() {
 }
 function removeSelectedLine() {
   if (!selectedLine.value) return
+  if (selectedLine.value.id) {
+    bannerError.value = 'Baris yang sudah tersimpan tidak bisa dihapus di sini — VOID baris itu dari detail bukti.'
+    return
+  }
   const index = lines.value.indexOf(selectedLine.value as LineDraft)
   if (index === -1) return
   lines.value.splice(index, 1)
@@ -485,6 +523,7 @@ function buildBatchPayload(): Record<string, unknown> {
     expenseDate: expenseDate.value || undefined,
     cashAccountId: cashAccountId.value,
     lines: lines.value.map(l => ({
+      ...(editingDocId.value && l.id ? { id: l.id } : {}),
       expenseAccountId: l.expenseAccountId,
       amount: l.amount,
       description: l.description.trim() || undefined,
@@ -511,6 +550,15 @@ async function submit() {
   cancelledNotice.value = false
   submitting.value = true
   try {
+    if (editingDocId.value) {
+      const docId = editingDocId.value
+      const updated = await withStepUp(headers =>
+        api.patch<ExpenseDocumentDetail>(`/operational-expenses/${docId}`, buildBatchPayload(), headers))
+      entriOpen.value = false
+      saveNotice.value = `${updated.documentNumber} diperbarui — total ${rupiah(updated.totalAmount)}.`
+      table.value?.reload()
+      return
+    }
     const created = await withStepUp(headers =>
       api.post<BatchResult>('/operational-expenses/batch', buildBatchPayload(), headers))
     documentModalRef.value?.clearDraft()
@@ -659,6 +707,17 @@ onMounted(loadOptions)
               title="Bukti sudah disetujui supervisor"
               description="Koreksi baris wajib lewat VOID + baris baru, tombol Ubah tidak tersedia lagi."
             />
+            <UButton
+              v-if="canEditLine()"
+              icon="i-lucide-pencil"
+              size="sm"
+              color="neutral"
+              variant="subtle"
+              class="self-start mt-1"
+              @click="openEditDocument"
+            >
+              Ubah Bukti
+            </UButton>
           </div>
 
           <DataTable
@@ -701,13 +760,13 @@ onMounted(loadOptions)
     <DocumentModal
       ref="documentModalRef"
       :open="entriOpen"
-      title="Biaya Operasional"
-      mode="entri"
+      :title="editingDocId ? `Biaya Operasional ${editingDocNumber}` : 'Biaya Operasional'"
+      :mode="editingDocId ? 'ubah' : 'entri'"
       :operator="operatorName"
       :dirty="entriDirty"
       :saving="submitting"
-      :draft-key="draftKey"
-      :draft-data="draftData"
+      :draft-key="editingDocId ? undefined : draftKey"
+      :draft-data="editingDocId ? undefined : draftData"
       @update:open="(v: boolean) => (entriOpen = v)"
       @restore-draft="restoreDraft"
       @new-line="openLineEntri"
@@ -786,7 +845,7 @@ onMounted(loadOptions)
               size="xs"
               color="error"
               variant="ghost"
-              :disabled="!selectedLine"
+              :disabled="!selectedLine || !!selectedLine.id"
               @click="removeSelectedLine"
             >
               Hapus

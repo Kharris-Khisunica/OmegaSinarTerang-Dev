@@ -30,6 +30,7 @@ import { CreateOperationalExpenseLineDto } from './dto/create-operational-expens
 import { OperationalExpenseQueryDto } from './dto/operational-expense-query.dto';
 import { ReviewOperationalExpenseDocumentDto } from './dto/review-operational-expense-document.dto';
 import { UpdateOperationalExpenseLineDto } from './dto/update-operational-expense-line.dto';
+import { UpdateOperationalExpenseDocumentDto } from './dto/update-operational-expense-document.dto';
 import { VoidOperationalExpenseLineDto } from './dto/void-operational-expense-line.dto';
 import {
   OperationalExpenseDocument,
@@ -499,6 +500,254 @@ export class OperationalExpensesService {
   }
 
   /**
+   * PATCH /operational-expenses/:id — edit SATU bukti sekaligus (9 Des 2026):
+   * tanggal, akun kas, baris lama diubah, baris baru ditambah, dalam SATU
+   * transaction. Aturan sama dengan updateLine():
+   * - hanya selama review_status BUKAN DISETUJUI (CLAUDE.md §3);
+   * - baris yang berubah: jurnal lamanya dibalik bertanggal HARI INI (§2.2),
+   *   lalu diposting ulang bertanggal tanggal bukti (baru), sourceType/
+   *   sourceId tetap baris itu sendiri.
+   * Batasan yang disengaja:
+   * - SEMUA baris aktif wajib ikut dikirim. Menghapus baris tetap lewat VOID
+   *   per baris — kalau edit boleh menghapus, OPERATOR punya jalan memutari
+   *   persetujuan VOID_DOCUMENT (§2.13).
+   * - Tanggal hanya boleh pindah di bulan yang sama (nomor bukti memuat
+   *   YYMM) dan tidak ke tanggal yang sudah punya bukti lain (satu bukti per
+   *   hari).
+   * - CASH_OUTFLOW dievaluasi atas baris baru, baris yang nominalnya naik,
+   *   atau semua baris kalau akun kas diganti.
+   * - Kasbon: sisa kasbon pekerja yang tersentuh tidak boleh jadi minus
+   *   (sudah dilunasi lewat Pelunasan Kasbon).
+   */
+  async updateDocument(
+    id: string,
+    dto: UpdateOperationalExpenseDocumentDto,
+    user: AuthenticatedUser,
+    authorizationRequestId: string | undefined,
+  ): Promise<OperationalExpenseDocumentWithTotal> {
+    const document = await this.documentsRepository.findOne({
+      where: { id },
+      relations: { lines: true },
+    });
+    if (!document) {
+      throw new BadRequestException('Bukti Kas Keluar tidak ditemukan.');
+    }
+    if (
+      document.reviewStatus === OperationalExpenseDocumentReviewStatus.DISETUJUI
+    ) {
+      throw new BadRequestException(
+        'Bukti sudah disetujui supervisor — gunakan VOID untuk koreksi.',
+      );
+    }
+
+    const newDate = parseDateOnly(dto.expenseDate);
+    const newDateStr = toDateOnlyString(newDate);
+    const dateChanged = newDateStr !== document.expenseDate;
+    if (
+      dateChanged &&
+      newDateStr.slice(0, 7) !== document.expenseDate.slice(0, 7)
+    ) {
+      throw new BadRequestException(
+        'Tanggal bukti hanya bisa dipindah di bulan yang sama (nomor bukti memuat bulan). Untuk bulan lain, VOID baris lalu entri ulang.',
+      );
+    }
+    const cashAccount = await this.resolveCashAccount(dto.cashAccountId);
+    const cashChanged = dto.cashAccountId !== document.cashAccountId;
+
+    const activeLines = document.lines.filter(
+      (l) => l.postingStatus === OperationalExpenseLinePostingStatus.POSTED,
+    );
+    const activeById = new Map(activeLines.map((l) => [l.id, l]));
+    const sentIds = new Set<string>();
+    for (let i = 0; i < dto.lines.length; i++) {
+      const lineId = dto.lines[i].id;
+      if (!lineId) continue;
+      if (!activeById.has(lineId)) {
+        throw new BadRequestException(
+          `Baris ke-${i + 1}: baris lama tidak ditemukan di bukti ini atau sudah VOID.`,
+        );
+      }
+      if (sentIds.has(lineId)) {
+        throw new BadRequestException(
+          `Baris ke-${i + 1}: baris yang sama terkirim dua kali.`,
+        );
+      }
+      sentIds.add(lineId);
+    }
+    if (sentIds.size !== activeLines.length) {
+      throw new BadRequestException(
+        'Semua baris aktif wajib ikut disimpan — untuk menghapus baris, VOID baris itu dari detail bukti.',
+      );
+    }
+
+    const accounts: ChartOfAccount[] = [];
+    for (let i = 0; i < dto.lines.length; i++) {
+      accounts.push(
+        await this.validateLineWithRowPrefix(dto.lines[i], user.role, i),
+      );
+    }
+
+    const changedIndexes: number[] = [];
+    for (let i = 0; i < dto.lines.length; i++) {
+      const lineDto = dto.lines[i];
+      const old = lineDto.id ? activeById.get(lineDto.id) : undefined;
+      if (!old || dateChanged || cashChanged || lineDiffers(old, lineDto)) {
+        changedIndexes.push(i);
+      }
+    }
+    if (changedIndexes.length === 0) {
+      return this.findOne(id);
+    }
+
+    const threshold = await this.readCashOutflowThreshold();
+    const approvalLines = cashAccount.requiresOutflowApproval
+      ? dto.lines.filter((lineDto) => {
+          const old = lineDto.id ? activeById.get(lineDto.id) : undefined;
+          const increased =
+            !old || cashChanged || lineDto.amount > Number(old.amount);
+          return increased && lineDto.amount > threshold;
+        })
+      : [];
+    const approvalAmount = approvalLines.reduce((s, l) => s + l.amount, 0);
+    const needsApproval = approvalLines.length > 0;
+    const contextSummary = `Ubah ${document.documentNumber}: ${buildBatchContextSummary(
+      cashAccount,
+      approvalLines,
+      approvalAmount,
+    )}`;
+    if (needsApproval && !authorizationRequestId) {
+      await this.stepUpService.requireApproval({
+        user,
+        actionType: ActionType.CASH_OUTFLOW,
+        payload: { accountId: dto.cashAccountId, amount: approvalAmount },
+        contextSummary,
+      });
+    }
+
+    await this.dataSource.transaction(async (manager) => {
+      if (needsApproval) {
+        await this.stepUpService.requireApproval({
+          user,
+          actionType: ActionType.CASH_OUTFLOW,
+          payload: { accountId: dto.cashAccountId, amount: approvalAmount },
+          contextSummary,
+          authorizationRequestId,
+          manager,
+        });
+      }
+
+      // Kunci header; tanggal tujuan tidak boleh sudah punya bukti lain.
+      const locked: {
+        review_status: OperationalExpenseDocumentReviewStatus;
+      }[] = await manager.query(
+        `SELECT review_status FROM operational_expense_documents WHERE id = $1 FOR UPDATE`,
+        [id],
+      );
+      if (
+        locked[0]?.review_status ===
+        OperationalExpenseDocumentReviewStatus.DISETUJUI
+      ) {
+        throw new BadRequestException(
+          'Bukti sudah disetujui supervisor — gunakan VOID untuk koreksi.',
+        );
+      }
+      if (dateChanged) {
+        const clash: { document_number: string }[] = await manager.query(
+          `SELECT document_number FROM operational_expense_documents
+            WHERE expense_date = $1 AND id <> $2`,
+          [newDateStr, id],
+        );
+        if (clash.length > 0) {
+          throw new BadRequestException(
+            `Tanggal ${newDateStr} sudah punya bukti ${clash[0].document_number} — satu bukti per hari. Tambahkan baris ke bukti itu, atau VOID baris di sini lalu entri ulang.`,
+          );
+        }
+      }
+      await manager.update(OperationalExpenseDocument, id, {
+        expenseDate: newDateStr,
+        cashAccountId: dto.cashAccountId,
+      });
+
+      const touchedWorkerIds = new Set<string>();
+      let lineOrder = document.lines.length;
+      for (const i of changedIndexes) {
+        const lineDto = dto.lines[i];
+        const expenseAccount = accounts[i];
+        let lineId: string;
+        if (lineDto.id) {
+          const old = activeById.get(lineDto.id)!;
+          if (old.workerId) touchedWorkerIds.add(old.workerId);
+          await this.reverseActiveLineEntry(
+            lineDto.id,
+            document.documentNumber,
+            user,
+            manager,
+          );
+          await manager.update(OperationalExpenseLine, lineDto.id, {
+            expenseAccountId: lineDto.expenseAccountId,
+            amount: lineDto.amount.toFixed(2),
+            description: lineDto.description ?? null,
+            referenceNumber: lineDto.referenceNumber ?? null,
+            workerId: lineDto.workerId ?? null,
+            vehicleId: lineDto.vehicleId ?? null,
+          });
+          lineId = lineDto.id;
+        } else {
+          lineOrder += 1;
+          const saved = await manager.save(
+            OperationalExpenseLine,
+            manager.create(OperationalExpenseLine, {
+              documentId: id,
+              lineOrder,
+              expenseAccountId: lineDto.expenseAccountId,
+              amount: lineDto.amount.toFixed(2),
+              description: lineDto.description ?? null,
+              referenceNumber: lineDto.referenceNumber ?? null,
+              workerId: lineDto.workerId ?? null,
+              vehicleId: lineDto.vehicleId ?? null,
+              createdBy: user.sub,
+            }),
+          );
+          lineId = saved.id;
+        }
+        if (lineDto.workerId) touchedWorkerIds.add(lineDto.workerId);
+
+        await this.journalPosterService.post(
+          {
+            entryDate: newDate,
+            description: lineDto.description
+              ? `${expenseAccount.name} — ${lineDto.description}`
+              : expenseAccount.name,
+            sourceType: 'OPERATIONAL_EXPENSE',
+            sourceId: lineId,
+            createdBy: user.sub,
+            periodLockMaxDaysOverride: BACKDATE_MAX_DAYS_OVERRIDE,
+            lines: [
+              {
+                accountId: lineDto.expenseAccountId,
+                debit: lineDto.amount,
+                credit: 0,
+                description: lineDto.description,
+              },
+              {
+                accountId: dto.cashAccountId,
+                debit: 0,
+                credit: lineDto.amount,
+                description: lineDto.id ? 'Kas keluar (koreksi)' : 'Kas keluar',
+              },
+            ],
+          },
+          manager,
+        );
+      }
+
+      await this.assertKasbonNotOverpaid([...touchedWorkerIds], manager);
+    });
+
+    return this.findOne(id);
+  }
+
+  /**
    * PATCH /operational-expenses/:id/review (Hari 32A tugas 5) — approval
    * SETELAH-FAKTA (pola sama SalesInvoicesService.review()/
    * CashTransfersService.review()), HANYA menyentuh 4 kolom review, tidak
@@ -778,6 +1027,112 @@ export class OperationalExpensesService {
     }
   }
 
+  /**
+   * Validasi akun/pekerja/kendaraan satu baris dengan prefiks "Baris ke-N"
+   * di pesan error (dipakai updateDocument) — pola sama createBatch().
+   */
+  private async validateLineWithRowPrefix(
+    lineDto: CreateOperationalExpenseBatchLineDto,
+    role: Role,
+    index: number,
+  ): Promise<ChartOfAccount> {
+    try {
+      const account = await this.resolveExpenseAccount(
+        lineDto.expenseAccountId,
+        role,
+      );
+      this.assertKasbonHasWorker(account, lineDto.workerId);
+      await this.assertOptionalWorkerAndVehicle(
+        lineDto.workerId,
+        lineDto.vehicleId,
+      );
+      return account;
+    } catch (err) {
+      if (err instanceof BadRequestException) {
+        const response = err.getResponse();
+        const message =
+          typeof response === 'string'
+            ? response
+            : ((response as { message?: string }).message ?? err.message);
+        throw new BadRequestException(`Baris ke-${index + 1}: ${message}`);
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Balik jurnal AKTIF satu baris, bertanggal HARI INI (§2.2) — pola sama
+   * updateLine(). Entry aktif berikutnya diposting pemanggil dengan
+   * sourceType/sourceId baris yang sama.
+   */
+  private async reverseActiveLineEntry(
+    lineId: string,
+    documentNumber: string,
+    user: AuthenticatedUser,
+    manager: EntityManager,
+  ): Promise<void> {
+    const activeEntry = await this.journalPosterService.findActiveEntry(
+      'OPERATIONAL_EXPENSE',
+      lineId,
+      manager,
+    );
+    if (!activeEntry) {
+      throw new BadRequestException(
+        'Jurnal untuk baris ini tidak ditemukan — tidak bisa diedit.',
+      );
+    }
+    await this.journalPosterService.post(
+      {
+        entryDate: new Date(),
+        description: `Pembalik koreksi baris Biaya Operasional ${documentNumber}`,
+        sourceType: 'OPERATIONAL_EXPENSE_EDIT_REVERSAL',
+        sourceId: activeEntry.id,
+        lines: activeEntry.lines.map((entryLine) => ({
+          accountId: entryLine.accountId,
+          debit: Number(entryLine.creditAmount),
+          credit: Number(entryLine.debitAmount),
+          description: entryLine.description ?? undefined,
+        })),
+        createdBy: user.sub,
+        isReversal: true,
+        reversedEntryId: activeEntry.id,
+      },
+      manager,
+    );
+  }
+
+  /**
+   * Sisa kasbon (Σ baris Kasbon POSTED − Σ Pelunasan Kasbon POSTED) tiap
+   * pekerja tidak boleh minus sesudah edit — rumus sama
+   * OperationalExpenseVoidHook.checkVoidable().
+   */
+  private async assertKasbonNotOverpaid(
+    workerIds: string[],
+    manager: EntityManager,
+  ): Promise<void> {
+    for (const workerId of workerIds) {
+      const rows: { outstanding: string; name: string }[] = await manager.query(
+        `SELECT w.name,
+                (SELECT COALESCE(SUM(l.amount), 0)
+                   FROM operational_expense_lines l
+                   JOIN chart_of_accounts c ON c.id = l.expense_account_id
+                  WHERE l.worker_id = w.id AND l.posting_status = 'POSTED'
+                    AND c.is_employee_receivable_account = true)
+                - (SELECT COALESCE(SUM(r.amount), 0)
+                     FROM kasbon_repayments r
+                    WHERE r.worker_id = w.id AND r.posting_status = 'POSTED')
+                  AS outstanding
+           FROM workers w WHERE w.id = $1`,
+        [workerId],
+      );
+      if (rows[0] && Math.round(Number(rows[0].outstanding) * 100) < 0) {
+        throw new BadRequestException(
+          `Kasbon ${rows[0].name} sudah dilunasi melebihi nilai baru — VOID dulu Pelunasan Kasbon terkait.`,
+        );
+      }
+    }
+  }
+
   private async readCashOutflowThreshold(): Promise<number> {
     const rows: { value: string }[] = await this.dataSource.query(
       `SELECT value FROM settings WHERE key = 'cash_outflow_approval_threshold'`,
@@ -875,6 +1230,20 @@ function buildBatchContextSummary(
 ): string {
   const amountText = `Rp ${totalAmount.toLocaleString('id-ID')}`;
   return `Pengeluaran ${cashAccount.name} ${amountText} (${lines.length} baris)`;
+}
+
+function lineDiffers(
+  old: OperationalExpenseLine,
+  next: CreateOperationalExpenseBatchLineDto,
+): boolean {
+  return (
+    old.expenseAccountId !== next.expenseAccountId ||
+    Math.round(Number(old.amount) * 100) !== Math.round(next.amount * 100) ||
+    (old.description ?? null) !== (next.description ?? null) ||
+    (old.referenceNumber ?? null) !== (next.referenceNumber ?? null) ||
+    (old.workerId ?? null) !== (next.workerId ?? null) ||
+    (old.vehicleId ?? null) !== (next.vehicleId ?? null)
+  );
 }
 
 function parseDateOnly(value: string): Date {
