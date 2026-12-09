@@ -405,6 +405,13 @@ async function submitDeliveryOrder() {
           <span class="text-muted">Subtotal</span>
           <span>{{ rupiah(Number(invoice.subtotal)) }}</span>
         </div>
+        <div
+          v-if="Number(invoice.invoiceDiscountAmount) > 0"
+          class="flex justify-between"
+        >
+          <span class="text-muted">Diskon Faktur</span>
+          <span>-{{ rupiah(Number(invoice.invoiceDiscountAmount)) }}</span>
+        </div>
         <div class="flex justify-between">
           <span class="text-muted">PPN Keluaran</span>
           <span>{{ rupiah(Number(invoice.outputVatAmount)) }}</span>

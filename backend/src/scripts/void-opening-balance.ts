@@ -6,6 +6,7 @@ import { AccountResolverService } from '../core/account-resolver/account-resolve
 import { PostJournalLineDto } from '../core/journal-poster/dto/post-journal.dto';
 import { JournalPosterService } from '../core/journal-poster/journal-poster.service';
 import { PeriodLockValidatorService } from '../core/period-lock/period-lock-validator.service';
+import { ArAccountResolverService } from '../core/receivables/ar-account-resolver.service';
 import {
   REVERSAL_SOURCE_TYPES,
   StockRecorderService,
@@ -41,6 +42,10 @@ import { StockMovementType } from '../modules/stock/entities/stock-movement.enti
  *
  * Tukar qty+harga saldo awal DUA barang (hotfix 09 Des 2026, lihat swapProducts()):
  *   node dist/scripts/void-opening-balance.js tukar <kode_produk_A> <kode_produk_B> --user <username_master> --reason "<alasan>" [--execute]
+ *
+ * Pelunasan PIUTANG saldo awal (hotfix 09 Des 2026, lihat payOpeningReceivables()):
+ *   node dist/scripts/void-opening-balance.js lunasi-piutang --kas <kode_akun_kas> --tanggal <YYYY-MM-DD> (--semua | --pelanggan <kode>[=<nominal>] ...) --user <username_master> --reason "<alasan>" [--execute]
+ *   node dist/scripts/void-opening-balance.js batal-lunasi <entry_number> --user <username_master> --reason "<alasan>" [--execute]
  */
 
 interface EntryRow {
@@ -79,6 +84,8 @@ interface LineRow {
 const REASON_CODE = 'DUPLIKAT_SALDO_AWAL';
 const CORRECTION_DESCRIPTION_PREFIX = 'Koreksi Saldo Awal';
 const SWAP_DESCRIPTION_PREFIX = 'Tukar Saldo Awal';
+const OPENING_AR_PAYMENT_SOURCE = 'OPENING_AR_PAYMENT';
+const OPENING_AR_PAYMENT_VOID_REASON = 'BATAL_PELUNASAN_SALDO_AWAL';
 
 function parseArgs(argv: string[]): {
   command: string | undefined;
@@ -90,14 +97,26 @@ function parseArgs(argv: string[]): {
   lots: string[];
   unit: string | undefined;
   oldValue: string | undefined;
+  cashCode: string | undefined;
+  date: string | undefined;
+  customers: string[];
+  all: boolean;
 } {
-  const [command, target, ...rest] = argv;
+  const [command, ...afterCommand] = argv;
+  const hasTarget =
+    afterCommand.length > 0 && !afterCommand[0].startsWith('--');
+  const target = hasTarget ? afterCommand[0] : undefined;
+  const rest = hasTarget ? afterCommand.slice(1) : afterCommand;
   let user: string | undefined;
   let reason: string | undefined;
   let execute = false;
   const lots: string[] = [];
   let unit: string | undefined;
   let oldValue: string | undefined;
+  let cashCode: string | undefined;
+  let date: string | undefined;
+  const customers: string[] = [];
+  let all = false;
   const positional: string[] = [];
   for (let i = 0; i < rest.length; i++) {
     if (!rest[i].startsWith('--')) positional.push(rest[i]);
@@ -107,6 +126,10 @@ function parseArgs(argv: string[]): {
     else if (rest[i] === '--lot') lots.push(rest[++i]);
     else if (rest[i] === '--satuan') unit = rest[++i];
     else if (rest[i] === '--nilai-lama') oldValue = rest[++i];
+    else if (rest[i] === '--kas') cashCode = rest[++i];
+    else if (rest[i] === '--tanggal') date = rest[++i];
+    else if (rest[i] === '--pelanggan') customers.push(rest[++i]);
+    else if (rest[i] === '--semua') all = true;
   }
   return {
     command,
@@ -118,6 +141,10 @@ function parseArgs(argv: string[]): {
     lots,
     unit,
     oldValue,
+    cashCode,
+    date,
+    customers,
+    all,
   };
 }
 
@@ -285,6 +312,20 @@ async function voidEntry(
         throw new Error(
           `${entry.entry_number} adalah jurnal koreksi saldo awal — tidak bisa dibatalkan lewat "void". Hubungi developer.`,
         );
+      }
+
+      // Piutang saldo awal yang sudah dilunasi (lunasi-piutang) tidak boleh
+      // ikut dibalik — saldo piutang pelanggan itu akan jadi minus.
+      const receivables = await loadOpeningReceivables(manager);
+      for (const l of lines) {
+        if (!l.customer_id || Number(l.debit_amount) <= 0) continue;
+        const r = receivables.get(l.customer_id);
+        const debitCents = Math.round(Number(l.debit_amount) * 100);
+        if (!r || r.outstandingCents < debitCents) {
+          throw new Error(
+            `${entry.entry_number}: piutang saldo awal pelanggan ${r ? `${r.code} ${r.name}` : l.customer_id} sudah (sebagian) dilunasi. Batalkan pelunasannya dulu lewat "batal-lunasi".`,
+          );
+        }
       }
 
       // Sanity: nilai stok pasangan (created_at sama) WAJIB sama persis dengan
@@ -1019,6 +1060,377 @@ async function swapProducts(
   });
 }
 
+interface OpeningReceivable {
+  customerId: string;
+  code: string;
+  name: string;
+  arAccountId: string | null;
+  accountId: string;
+  outstandingCents: number;
+}
+
+/**
+ * Sisa piutang SALDO AWAL per pelanggan — HANYA dari jurnal saldo awal
+ * (OPENING_BALANCE), pelunasannya (OPENING_AR_PAYMENT), dan pembalik
+ * keduanya. Pembayaran faktur biasa (PAYMENT) sengaja tidak ikut: itu
+ * melunasi faktur, bukan saldo awal.
+ */
+async function loadOpeningReceivables(
+  manager: EntityManager,
+): Promise<Map<string, OpeningReceivable>> {
+  const rows: {
+    customer_id: string;
+    code: string;
+    name: string;
+    ar_account_id: string | null;
+    account_id: string;
+    outstanding: string;
+  }[] = await manager.query(
+    `WITH src AS (
+       SELECT id FROM journal_entries
+        WHERE source_type IN ('OPENING_BALANCE', $1)
+     ), scope AS (
+       SELECT id FROM src
+       UNION
+       SELECT r.id FROM journal_entries r
+        WHERE r.reversed_entry_id IN (SELECT id FROM src)
+     )
+     SELECT jel.customer_id, c.code, c.name, c.ar_account_id, jel.account_id,
+            SUM(jel.debit_amount - jel.credit_amount) AS outstanding
+       FROM journal_entry_lines jel
+       JOIN chart_of_accounts coa
+         ON coa.id = jel.account_id AND coa.is_receivable_account = true
+       JOIN customers c ON c.id = jel.customer_id
+      WHERE jel.journal_entry_id IN (SELECT id FROM scope)
+      GROUP BY jel.customer_id, c.code, c.name, c.ar_account_id, jel.account_id
+     HAVING SUM(jel.debit_amount - jel.credit_amount) <> 0
+      ORDER BY c.code`,
+    [OPENING_AR_PAYMENT_SOURCE],
+  );
+  const result = new Map<string, OpeningReceivable>();
+  for (const r of rows) {
+    if (result.has(r.customer_id)) {
+      throw new Error(
+        `Piutang saldo awal pelanggan ${r.code} ${r.name} tersebar di lebih dari satu akun piutang — hubungi developer.`,
+      );
+    }
+    result.set(r.customer_id, {
+      customerId: r.customer_id,
+      code: r.code,
+      name: r.name,
+      arAccountId: r.ar_account_id,
+      accountId: r.account_id,
+      outstandingCents: Math.round(Number(r.outstanding) * 100),
+    });
+  }
+  return result;
+}
+
+function parseIsoDate(value: string | undefined, usage: string): Date {
+  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error(usage);
+  const [y, mo, d] = value.split('-').map(Number);
+  const date = new Date(Date.UTC(y, mo - 1, d));
+  if (date.getUTCMonth() !== mo - 1 || date.getUTCDate() !== d) {
+    throw new Error(`Tanggal "${value}" tidak valid.`);
+  }
+  return date;
+}
+
+/**
+ * lunasi-piutang: penerimaan kas atas piutang SALDO AWAL (tidak punya
+ * faktur, jadi tidak bisa lewat layar Penerimaan Kas). Satu jurnal per
+ * pelanggan — Kas (D) / Piutang pelanggan (K), customer_id ikut — bertanggal
+ * --tanggal. Tanggal divalidasi PeriodLockValidator seperti transaksi biasa
+ * (bukan pengecualian saldo awal), jadi backdate_max_days harus cukup.
+ * Default melunasi seluruh sisa; `--pelanggan KODE=nominal` untuk sebagian.
+ */
+async function payOpeningReceivables(
+  dataSource: DataSource,
+  journalPoster: JournalPosterService,
+  arResolver: ArAccountResolverService,
+  args: ReturnType<typeof parseArgs>,
+): Promise<void> {
+  const usage =
+    'Pemakaian: lunasi-piutang --kas <kode_akun_kas> --tanggal <YYYY-MM-DD> (--semua | --pelanggan <kode>[=<nominal>] ...) --user <username_master> --reason "<alasan, min. 10 karakter>" [--execute]';
+  const { user, execute, cashCode, all, customers } = args;
+  if (!user || !cashCode || all === customers.length > 0) {
+    throw new Error(usage);
+  }
+  const reason = assertReason(args.reason, usage);
+  const date = parseIsoDate(args.date, usage);
+
+  await dataSource.transaction(async (manager) => {
+    // Dua eksekusi bersamaan tidak bisa sama-sama melunasi sisa yang sama.
+    await manager.query(
+      `SELECT pg_advisory_xact_lock(hashtext('opening-ar-payment'))`,
+    );
+    const userId = await resolveMasterUser(user, manager);
+
+    const openingRows: { value: string }[] = await manager.query(
+      `SELECT value FROM settings WHERE key = 'opening_balance_date'`,
+    );
+    const openingDate = openingRows[0]?.value;
+    if (!openingDate)
+      throw new Error('settings.opening_balance_date belum diisi.');
+    if (args.date! <= openingDate) {
+      throw new Error(
+        `Tanggal pelunasan harus SESUDAH tanggal saldo awal (${openingDate}).`,
+      );
+    }
+
+    const cashRows: { id: string; code: string; name: string }[] =
+      await manager.query(
+        `SELECT id, code, name FROM chart_of_accounts
+          WHERE code = $1 AND is_cash_account = true AND is_active = true`,
+        [cashCode],
+      );
+    if (!cashRows[0]) {
+      throw new Error(
+        `Akun kas/bank aktif dengan kode "${cashCode}" tidak ada.`,
+      );
+    }
+    const cash = cashRows[0];
+
+    const receivables = await loadOpeningReceivables(manager);
+    const byCode = new Map([...receivables.values()].map((r) => [r.code, r]));
+
+    const plans: { r: OpeningReceivable; payCents: number }[] = [];
+    if (all) {
+      for (const r of receivables.values()) {
+        if (r.outstandingCents > 0)
+          plans.push({ r, payCents: r.outstandingCents });
+      }
+    } else {
+      for (const spec of customers) {
+        const [code, nominal] = spec.split('=');
+        const r = byCode.get(code);
+        if (!r || r.outstandingCents <= 0) {
+          throw new Error(
+            `Pelanggan "${code}" tidak punya sisa piutang saldo awal.`,
+          );
+        }
+        if (plans.some((p) => p.r.code === code)) {
+          throw new Error(`Pelanggan "${code}" disebut lebih dari sekali.`);
+        }
+        let payCents = r.outstandingCents;
+        if (nominal !== undefined) {
+          if (!/^\d+(\.\d{1,2})?$/.test(nominal)) {
+            throw new Error(
+              `Nominal "${nominal}" untuk ${code} tidak valid — tulis tanpa titik ribuan, mis. 1500000.`,
+            );
+          }
+          payCents = Math.round(Number(nominal) * 100);
+          if (payCents <= 0 || payCents > r.outstandingCents) {
+            throw new Error(
+              `Nominal ${code} harus > 0 dan tidak melebihi sisa Rp ${rp(r.outstandingCents / 100)}.`,
+            );
+          }
+        }
+        plans.push({ r, payCents });
+      }
+    }
+    if (plans.length === 0) {
+      throw new Error(
+        'Tidak ada piutang saldo awal yang tersisa untuk dilunasi.',
+      );
+    }
+
+    // Akun piutang lewat fungsi bersama (CLAUDE.md §3) — wajib sama dengan
+    // akun yang didebit saldo awal, kalau tidak saldonya terbelah.
+    for (const { r } of plans) {
+      const resolved = await arResolver.resolve(
+        { arAccountId: r.arAccountId },
+        manager,
+      );
+      if (resolved !== r.accountId) {
+        throw new Error(
+          `Akun piutang pelanggan ${r.code} sekarang berbeda dari akun saldo awalnya — hubungi developer.`,
+        );
+      }
+    }
+
+    console.log('PELUNASAN PIUTANG SALDO AWAL');
+    console.log(`  tanggal : ${args.date}`);
+    console.log(`  kas     : ${cash.code} ${cash.name}\n`);
+    console.log(
+      `  ${'Kode'.padEnd(12)} ${'Pelanggan'.padEnd(32)} ${'Sisa'.padStart(18)} ${'Dilunasi'.padStart(18)} ${'Sisa sesudah'.padStart(18)}`,
+    );
+    let totalCents = 0;
+    for (const { r, payCents } of plans) {
+      totalCents += payCents;
+      console.log(
+        `  ${r.code.padEnd(12)} ${r.name.slice(0, 32).padEnd(32)} ${rp(r.outstandingCents / 100).padStart(18)} ${rp(payCents / 100).padStart(18)} ${rp((r.outstandingCents - payCents) / 100).padStart(18)}`,
+      );
+    }
+    console.log(
+      `\n  ${plans.length} pelanggan, total Rp ${rp(totalCents / 100)} — ${plans.length} jurnal: ${cash.code} (D) / Piutang pelanggan (K).`,
+    );
+
+    if (!execute) {
+      console.log(
+        '\nDRY-RUN — tidak ada yang diubah. Tambahkan --execute untuk menjalankan.',
+      );
+      throw new DryRunRollback();
+    }
+
+    const entryNumbers: string[] = [];
+    for (const { r, payCents } of plans) {
+      const amount = payCents / 100;
+      const description = `Pelunasan piutang saldo awal ${r.code} ${r.name}`;
+      const entry = await journalPoster.post(
+        {
+          entryDate: date,
+          description,
+          sourceType: OPENING_AR_PAYMENT_SOURCE,
+          sourceId: null,
+          createdBy: userId,
+          lines: [
+            { accountId: cash.id, debit: amount, credit: 0, description },
+            {
+              accountId: r.accountId,
+              debit: 0,
+              credit: amount,
+              description,
+              customerId: r.customerId,
+            },
+          ],
+        },
+        manager,
+      );
+      entryNumbers.push(entry.entryNumber);
+      await manager.query(
+        `INSERT INTO audit_logs (user_id, action, entity, entity_id, before_data, after_data)
+         VALUES ($1, 'PAY_OPENING_RECEIVABLE', 'journal_entries', $2, $3, $4)`,
+        [
+          userId,
+          entry.id,
+          JSON.stringify({
+            customerCode: r.code,
+            outstanding: r.outstandingCents / 100,
+          }),
+          JSON.stringify({
+            journalEntryNumber: entry.entryNumber,
+            entryDate: args.date,
+            cashAccount: cash.code,
+            amount,
+            reason,
+          }),
+        ],
+      );
+      console.log(`  ${entry.entryNumber}  ${r.code}  Rp ${rp(amount)}`);
+    }
+    console.log(`\nSELESAI. ${entryNumbers.length} jurnal pelunasan dibuat.`);
+  });
+}
+
+/**
+ * batal-lunasi: membalik SATU jurnal pelunasan piutang saldo awal (salah
+ * akun kas/nominal/pelanggan). Pola VOID biasa: jurnal pembalik bertanggal
+ * HARI INI (§2.2). Sesudahnya lunasi-piutang bisa dijalankan ulang.
+ */
+async function voidOpeningReceivablePayment(
+  dataSource: DataSource,
+  journalPoster: JournalPosterService,
+  args: ReturnType<typeof parseArgs>,
+): Promise<void> {
+  const usage =
+    'Pemakaian: batal-lunasi <entry_number> --user <username_master> --reason "<alasan, min. 10 karakter>" [--execute]';
+  const { target, user, execute } = args;
+  if (!target || !user) throw new Error(usage);
+  const reason = assertReason(args.reason, usage);
+
+  await dataSource.transaction(async (manager) => {
+    const userId = await resolveMasterUser(user, manager);
+    const entries: {
+      id: string;
+      entry_number: string;
+      entry_date: string;
+      source_type: string;
+      reversed_by: string | null;
+    }[] = await manager.query(
+      `SELECT je.id, je.entry_number, je.entry_date::text AS entry_date, je.source_type,
+              (SELECT r.entry_number FROM journal_entries r
+                WHERE r.reversed_entry_id = je.id) AS reversed_by
+         FROM journal_entries je
+        WHERE je.entry_number = $1
+        FOR UPDATE`,
+      [target],
+    );
+    const entry = entries[0];
+    if (!entry || entry.source_type !== OPENING_AR_PAYMENT_SOURCE) {
+      throw new Error(`"${target}" bukan jurnal pelunasan piutang saldo awal.`);
+    }
+    if (entry.reversed_by) {
+      throw new Error(
+        `${entry.entry_number} sudah dibatalkan oleh ${entry.reversed_by}.`,
+      );
+    }
+    const lines = await loadLines(entry.id, manager);
+    console.log(
+      `AKAN DIBATALKAN: ${entry.entry_number} (tanggal ${entry.entry_date})`,
+    );
+    console.log('  pembalik bertanggal HARI INI, D/K ditukar:');
+    for (const l of lines) {
+      console.log(
+        `    ${l.account_code} ${l.account_name.padEnd(32)} D ${rp(l.debit_amount).padStart(18)}  K ${rp(l.credit_amount).padStart(18)}  ${l.description ?? ''}`,
+      );
+    }
+    if (!execute) {
+      console.log(
+        '\nDRY-RUN — tidak ada yang diubah. Tambahkan --execute untuk menjalankan.',
+      );
+      throw new DryRunRollback();
+    }
+
+    const rawLines: {
+      account_id: string;
+      debit_amount: string;
+      credit_amount: string;
+      description: string | null;
+      customer_id: string | null;
+    }[] = await manager.query(
+      `SELECT account_id, debit_amount, credit_amount, description, customer_id
+         FROM journal_entry_lines WHERE journal_entry_id = $1
+        ORDER BY line_order`,
+      [entry.id],
+    );
+    const reversal = await journalPoster.post(
+      {
+        entryDate: new Date(),
+        description: reason,
+        sourceType: 'VOID_REVERSAL',
+        sourceId: entry.id,
+        createdBy: userId,
+        isReversal: true,
+        reversedEntryId: entry.id,
+        voidReasonCode: OPENING_AR_PAYMENT_VOID_REASON,
+        voidReasonNote: reason,
+        lines: rawLines.map((l) => ({
+          accountId: l.account_id,
+          debit: Number(l.credit_amount),
+          credit: Number(l.debit_amount),
+          description: l.description ?? undefined,
+          customerId: l.customer_id ?? undefined,
+        })),
+      },
+      manager,
+    );
+    await manager.query(
+      `INSERT INTO audit_logs (user_id, action, entity, entity_id, before_data, after_data)
+       VALUES ($1, 'VOID_OPENING_RECEIVABLE_PAYMENT', 'journal_entries', $2, $3, $4)`,
+      [
+        userId,
+        entry.id,
+        JSON.stringify({ journalEntryNumber: entry.entry_number }),
+        JSON.stringify({ reversalEntryNumber: reversal.entryNumber, reason }),
+      ],
+    );
+    console.log(
+      `\nSELESAI. ${entry.entry_number} dibalik oleh ${reversal.entryNumber}.`,
+    );
+  });
+}
+
 function round4(value: number): number {
   return Math.round(value * 10000) / 10000;
 }
@@ -1031,10 +1443,12 @@ async function main(): Promise<void> {
     args.command !== 'list' &&
     args.command !== 'void' &&
     args.command !== 'koreksi' &&
-    args.command !== 'tukar'
+    args.command !== 'tukar' &&
+    args.command !== 'lunasi-piutang' &&
+    args.command !== 'batal-lunasi'
   ) {
     console.log(
-      'Pemakaian:\n  list\n  void <entry_number|SEMUA> --user <username_master> --reason "<alasan>" [--execute]\n  koreksi <kode_produk> --lot <qty>@<harga> [--lot ...] [--satuan <nama>] [--nilai-lama <rupiah>] --user <username_master> --reason "<alasan>" [--execute]\n  tukar <kode_produk_A> <kode_produk_B> --user <username_master> --reason "<alasan>" [--execute]',
+      'Pemakaian:\n  list\n  void <entry_number|SEMUA> --user <username_master> --reason "<alasan>" [--execute]\n  koreksi <kode_produk> --lot <qty>@<harga> [--lot ...] [--satuan <nama>] [--nilai-lama <rupiah>] --user <username_master> --reason "<alasan>" [--execute]\n  tukar <kode_produk_A> <kode_produk_B> --user <username_master> --reason "<alasan>" [--execute]\n  lunasi-piutang --kas <kode_akun_kas> --tanggal <YYYY-MM-DD> (--semua | --pelanggan <kode>[=<nominal>] ...) --user <username_master> --reason "<alasan>" [--execute]\n  batal-lunasi <entry_number> --user <username_master> --reason "<alasan>" [--execute]',
     );
     process.exitCode = 1;
     return;
@@ -1054,6 +1468,19 @@ async function main(): Promise<void> {
         app.get(StockRecorderService),
         app.get(PeriodLockValidatorService),
         app.get(AccountResolverService),
+        args,
+      );
+    } else if (args.command === 'lunasi-piutang') {
+      await payOpeningReceivables(
+        dataSource,
+        app.get(JournalPosterService),
+        app.get(ArAccountResolverService),
+        args,
+      );
+    } else if (args.command === 'batal-lunasi') {
+      await voidOpeningReceivablePayment(
+        dataSource,
+        app.get(JournalPosterService),
         args,
       );
     } else if (args.command === 'tukar') {

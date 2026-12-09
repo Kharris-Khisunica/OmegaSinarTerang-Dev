@@ -5,6 +5,7 @@
 export type JournalSourceType =
   | 'MANUAL'
   | 'OPENING_BALANCE'
+  | 'OPENING_AR_PAYMENT'
   | 'PURCHASE_INVOICE'
   | 'PURCHASE_RETURN'
   | 'SALES_INVOICE'
