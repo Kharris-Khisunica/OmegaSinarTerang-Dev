@@ -69,6 +69,44 @@ describe('PeriodLockValidatorService', () => {
         ),
       ).rejects.toThrow(/maksimal mundur/i);
     });
+
+    // Override modul (7 hari Biaya Operasional/Pindah Buku) = batas minimum:
+    // setting yang lebih longgar ikut berlaku, setting yang lebih ketat tidak.
+    // Setting diubah di dalam transaction lalu di-rollback lewat sentinel.
+    async function validateWithSetting(
+      settingDays: number,
+      daysAgo: number,
+    ): Promise<void> {
+      const date = new Date();
+      date.setUTCDate(date.getUTCDate() - daysAgo);
+      const sentinel = new Error('rollback');
+      try {
+        await dataSource.transaction(async (manager) => {
+          await manager.query(
+            `UPDATE settings SET value = $1 WHERE key = 'backdate_max_days'`,
+            [String(settingDays)],
+          );
+          await service.validate(date, manager, 7);
+          throw sentinel;
+        });
+      } catch (err) {
+        if (err !== sentinel) throw err;
+      }
+    }
+
+    it('override 7 + setting 2 -> mundur 7 lolos, mundur 8 ditolak', async () => {
+      await expect(validateWithSetting(2, 7)).resolves.toBeUndefined();
+      await expect(validateWithSetting(2, 8)).rejects.toThrow(
+        /maksimal mundur 7 hari/i,
+      );
+    });
+
+    it('override 7 + setting dinaikkan 10 -> mundur 9 lolos, mundur 11 ditolak', async () => {
+      await expect(validateWithSetting(10, 9)).resolves.toBeUndefined();
+      await expect(validateWithSetting(10, 11)).rejects.toThrow(
+        /maksimal mundur 10 hari/i,
+      );
+    });
   });
 
   describe('assertOpeningBalanceDate (pengecualian bernama Saldo Awal)', () => {

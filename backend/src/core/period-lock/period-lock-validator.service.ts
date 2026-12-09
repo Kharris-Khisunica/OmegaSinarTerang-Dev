@@ -28,7 +28,16 @@ export class PeriodLockValidatorService {
     const rows: { value: string }[] = await manager.query(
       `SELECT value FROM settings WHERE key = 'backdate_max_days'`,
     );
-    const maxDays = maxDaysOverride ?? (rows[0] ? Number(rows[0].value) : 2);
+    const settingDays = rows[0] ? Number(rows[0].value) : 2;
+    // Override = batas MINIMUM khusus modul (7 hari Biaya Operasional/Pindah
+    // Buku), bukan pengganti setting: kalau MASTER menaikkan
+    // backdate_max_days di atasnya (mis. sementara saat migrasi transaksi
+    // lama), modul ber-override ikut longgar, tidak malah lebih ketat dari
+    // modul lain.
+    const maxDays =
+      maxDaysOverride !== undefined
+        ? Math.max(maxDaysOverride, settingDays)
+        : settingDays;
 
     const today = startOfUtcDay(new Date());
     const target = startOfUtcDay(date);
