@@ -32,8 +32,33 @@ import type { Column, RowAction } from '~/types/data-table'
  * sekarang -- HANYA menambahkan label pihak di tiap baris (sekarang bisa
  * lintas pihak, operator perlu tahu selisih itu punya siapa).
  */
+/**
+ * Mode revisi (PATCH /payments/:id/revise, pola §2.16a): form diisi dari
+ * batch yang sudah ada. `outstanding` tiap baris = sisa faktur SEANDAINYA
+ * batch ini tidak ada (backend `outstandingExcludingBatch`), karena revisi
+ * membalik alokasi lama sebelum menulis yang baru. `reason` = alasan Batal
+ * Cetak kalau batch sudah dicetak.
+ */
+export interface PaymentReviseSource {
+  batchId: string
+  paymentDate: string
+  notes: string | null
+  reason?: string
+  lines: {
+    invoiceId: string
+    invoiceNumber: string
+    invoiceDate: string | null
+    partyId: string | null
+    partyName: string
+    outstandingExcludingBatch: number
+    settledInFull: boolean
+    methods: { cashAccountId: string, amount: number }[]
+  }[]
+}
+
 const props = defineProps<{
   invoiceType: 'SALES' | 'PURCHASE'
+  revise?: PaymentReviseSource
 }>()
 
 const emit = defineEmits<{
@@ -126,11 +151,29 @@ onMounted(() => {
 })
 
 // ---- Header: tanggal + catatan saja -- metode sudah pindah ke per baris ---
-const paymentDate = ref(todayIso())
-const notes = ref('')
+const paymentDate = ref(props.revise?.paymentDate ?? todayIso())
+const notes = ref(props.revise?.notes ?? '')
+
+// Baris asal batch yang direvisi, per faktur -- dipakai mengisi grid awal
+// dan memulihkan sisa faktur di picker (faktur yang dilunasi batch ini sendiri
+// tidak muncul lagi di daftar faktur terbuka).
+const reviseLinesById = new Map((props.revise?.lines ?? []).map(l => [l.invoiceId, l]))
+
+function reviseLineToRow(l: PaymentReviseSource['lines'][number]): AllocationRow {
+  return {
+    partyId: l.partyId ?? '',
+    partyName: l.partyName,
+    invoiceId: l.invoiceId,
+    invoiceNumber: l.invoiceNumber,
+    invoiceDate: l.invoiceDate ?? '',
+    outstanding: l.outstandingExcludingBatch,
+    methods: l.methods.map(m => ({ cashAccountId: m.cashAccountId, amount: m.amount })),
+    settleInFull: l.settledInFull
+  }
+}
 
 // ---- Grid baris: pihak + faktur + metode(per baris) + lunas, lintas pihak -
-const rows = ref<AllocationRow[]>([])
+const rows = ref<AllocationRow[]>((props.revise?.lines ?? []).map(reviseLineToRow))
 const editingIndex = ref<number | null>(null)
 
 function rowDiscrepancy(row: AllocationRow): number | null {
@@ -229,7 +272,30 @@ async function loadPicker() {
         .filter((_, idx) => idx !== editingIndex.value)
         .map(r => r.invoiceId)
     )
-    pickerRows.value = result.invoices.filter(inv => !usedIds.has(inv.invoiceId))
+    // Mode revisi: sisa faktur yang dilunasi batch ini dipulihkan (alokasi
+    // lamanya akan dibalik), dan faktur asal yang sudah lunas oleh batch ini
+    // ditawarkan lagi kalau barisnya sempat dihapus dari grid.
+    const merged = result.invoices.map((inv) => {
+      const original = reviseLinesById.get(inv.invoiceId)
+      return original ? { ...inv, outstanding: original.outstandingExcludingBatch } : inv
+    })
+    const seen = new Set(merged.map(inv => inv.invoiceId))
+    const search = pickerSearch.value.trim().toLowerCase()
+    for (const original of reviseLinesById.values()) {
+      if (seen.has(original.invoiceId)) continue
+      if (pickerPartyId.value && original.partyId !== pickerPartyId.value) continue
+      if (search && !original.invoiceNumber.toLowerCase().includes(search)) continue
+      merged.push({
+        invoiceId: original.invoiceId,
+        invoiceNumber: original.invoiceNumber,
+        invoiceDate: original.invoiceDate ?? '',
+        totalAmount: original.outstandingExcludingBatch,
+        outstanding: original.outstandingExcludingBatch,
+        partyId: original.partyId ?? '',
+        partyName: original.partyName
+      })
+    }
+    pickerRows.value = merged.filter(inv => !usedIds.has(inv.invoiceId))
   } catch (err) {
     pickerError.value = getErrorMessage(err, 'Gagal memuat daftar faktur terbuka.')
   } finally {
@@ -357,16 +423,24 @@ async function submitConfirm() {
   discrepancyConfirmOpen.value = false
   confirmSubmitting.value = true
   confirmError.value = ''
+  const body = {
+    invoiceType: props.invoiceType,
+    paymentDate: paymentDate.value,
+    lines: linesToSubmit(),
+    notes: notes.value.trim() || undefined
+  }
   try {
+    const revise = props.revise
     const result = await withStepUp(headers =>
-      api.post<{ paymentBatch: { id: string } }>('/payments/confirm', {
-        invoiceType: props.invoiceType,
-        paymentDate: paymentDate.value,
-        lines: linesToSubmit(),
-        notes: notes.value.trim() || undefined
-      }, headers)
+      revise
+        ? api.patch<{ paymentBatch: { id: string } }>(
+            `/payments/${revise.batchId}/revise`,
+            { ...body, reason: revise.reason || undefined },
+            headers
+          )
+        : api.post<{ paymentBatch: { id: string } }>('/payments/confirm', body, headers)
     )
-    resetForm()
+    if (!revise) resetForm()
     emit('confirmed', result.paymentBatch.id)
   } catch (err) {
     if (err instanceof StepUpCancelledError) return
@@ -496,7 +570,7 @@ function resetForm() {
       class="self-start"
       @click="requestConfirm"
     >
-      Konfirmasi Pembayaran
+      {{ revise ? 'Simpan Revisi' : 'Konfirmasi Pembayaran' }}
     </UButton>
 
     <UModal

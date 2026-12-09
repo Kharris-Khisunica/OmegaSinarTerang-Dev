@@ -6,7 +6,10 @@ import { AccountResolverService } from '../core/account-resolver/account-resolve
 import { PostJournalLineDto } from '../core/journal-poster/dto/post-journal.dto';
 import { JournalPosterService } from '../core/journal-poster/journal-poster.service';
 import { PeriodLockValidatorService } from '../core/period-lock/period-lock-validator.service';
-import { StockRecorderService } from '../core/stock-recorder/stock-recorder.service';
+import {
+  REVERSAL_SOURCE_TYPES,
+  StockRecorderService,
+} from '../core/stock-recorder/stock-recorder.service';
 import { StockMovementType } from '../modules/stock/entities/stock-movement.entity';
 
 /**
@@ -163,7 +166,7 @@ async function loadMovements(
             sm.warehouse_id, sm.qty_base_unit, sm.unit_cost,
             lot.qty_in, lot.qty_remaining,
             EXISTS (SELECT 1 FROM stock_movements r
-                     WHERE r.source_type IN ('VOID_REVERSAL', 'OPENING_CORRECTION')
+                     WHERE r.source_type = ANY($2)
                        AND r.source_id = sm.id) AS already_reversed
        FROM stock_movements sm
        LEFT JOIN products p ON p.id = sm.product_id
@@ -172,7 +175,7 @@ async function loadMovements(
         AND sm.created_at =
             (SELECT je.created_at FROM journal_entries je WHERE je.id = $1)
       ORDER BY p.display_name`,
-    [entryId],
+    [entryId, REVERSAL_SOURCE_TYPES],
   );
 }
 
@@ -522,10 +525,10 @@ async function loadOldLot(
         AND sm.qty_base_unit > 0
         AND NOT EXISTS (SELECT 1 FROM stock_movements r
                          WHERE r.source_id = sm.id
-                           AND r.source_type IN ('VOID_REVERSAL', 'OPENING_CORRECTION'))
+                           AND r.source_type = ANY($2))
       ORDER BY sm.created_at
       FOR UPDATE OF sm`,
-    [product.id],
+    [product.id, REVERSAL_SOURCE_TYPES],
   );
   if (rows.length === 0) {
     throw new Error(`Produk ${product.code} tidak punya lot saldo awal aktif.`);

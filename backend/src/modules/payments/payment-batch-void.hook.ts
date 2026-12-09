@@ -53,23 +53,37 @@ export class PaymentBatchVoidHook implements VoidHook, OnModuleInit {
       voidReasonNote: reasonNote,
     });
 
-    const lines = await manager.find(Payment, {
-      where: { paymentBatchId: sourceId },
-    });
-    for (const line of lines) {
-      const discrepancyCents = Math.round(Number(line.discrepancyAmount) * 100);
-      if (
-        line.settledInFull &&
-        Math.abs(discrepancyCents) > DISCREPANCY_FLAG_THRESHOLD_CENTS
-      ) {
-        const table =
-          line.invoiceType === PaymentInvoiceType.SALES
-            ? SalesInvoice
-            : PurchaseInvoice;
-        await manager.update(table, line.invoiceId, {
-          paymentDiscrepancyFlagged: false,
-        });
-      }
+    await clearDiscrepancyFlags(sourceId, manager);
+  }
+}
+
+/**
+ * Menurunkan tanda `payment_discrepancy_flagged` di faktur yang tadinya
+ * ditandai oleh baris batch ini (CLAUDE.md §2.18). Dipakai VOID (hook di atas)
+ * dan revisi (PaymentsService.reviseBatch) — keduanya membatalkan alokasi
+ * lama, jadi tanda dari alokasi lama tidak boleh tertinggal. Revisi menulis
+ * ulang tanda dari baris barunya sendiri sesudah ini.
+ */
+export async function clearDiscrepancyFlags(
+  batchId: string,
+  manager: EntityManager,
+): Promise<void> {
+  const lines = await manager.find(Payment, {
+    where: { paymentBatchId: batchId },
+  });
+  for (const line of lines) {
+    const discrepancyCents = Math.round(Number(line.discrepancyAmount) * 100);
+    if (
+      line.settledInFull &&
+      Math.abs(discrepancyCents) > DISCREPANCY_FLAG_THRESHOLD_CENTS
+    ) {
+      const table =
+        line.invoiceType === PaymentInvoiceType.SALES
+          ? SalesInvoice
+          : PurchaseInvoice;
+      await manager.update(table, line.invoiceId, {
+        paymentDiscrepancyFlagged: false,
+      });
     }
   }
 }

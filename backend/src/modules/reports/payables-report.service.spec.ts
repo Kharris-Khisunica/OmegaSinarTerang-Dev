@@ -1,3 +1,4 @@
+import { DocumentReviseService } from '../../core/document-revise/document-revise.service';
 import { DataSource } from 'typeorm';
 import { AccountResolverService } from '../../core/account-resolver/account-resolver.service';
 import { DocumentCounterService } from '../../core/document-counter/document-counter.service';
@@ -102,6 +103,7 @@ describe('PayablesReportService', () => {
       {} as unknown as StepUpService,
       {} as unknown as VoidEngineService,
       {} as unknown as PrintLockService,
+      {} as unknown as DocumentReviseService,
     );
     const settingsService = new SettingsService(
       dataSource.getRepository(Setting),

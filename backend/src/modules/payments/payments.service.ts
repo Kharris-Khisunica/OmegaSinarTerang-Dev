@@ -2,6 +2,10 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource, EntityManager } from 'typeorm';
 import { AccountResolverService } from '../../core/account-resolver/account-resolver.service';
+import {
+  ApplyChangesResult,
+  DocumentReviseService,
+} from '../../core/document-revise/document-revise.service';
 import { DocumentCounterService } from '../../core/document-counter/document-counter.service';
 import { JournalPosterService } from '../../core/journal-poster/journal-poster.service';
 import { PostJournalLineDto } from '../../core/journal-poster/dto/post-journal.dto';
@@ -18,18 +22,33 @@ import { JournalEntry } from '../journal-entries/entities/journal-entry.entity';
 import { PurchaseInvoice } from '../purchase-invoices/entities/purchase-invoice.entity';
 import { SalesInvoice } from '../sales-invoices/entities/sales-invoice.entity';
 import { ConfirmPaymentDto } from './dto/confirm-payment.dto';
+import { ConfirmPaymentLineDto } from './dto/confirm-payment-line.dto';
 import { OpenInvoicesQueryDto } from './dto/open-invoices-query.dto';
 import { PaymentQueryDto } from './dto/payment-query.dto';
+import { RevisePaymentDto } from './dto/revise-payment.dto';
 import { VoidPaymentDto } from './dto/void-payment.dto';
-import { PaymentBatch } from './entities/payment-batch.entity';
+import {
+  PaymentBatch,
+  PaymentBatchPostingStatus,
+  PaymentBatchPrintStatus,
+} from './entities/payment-batch.entity';
 import { Payment, PaymentInvoiceType } from './entities/payment.entity';
 import { PaymentMethod } from './entities/payment-method.entity';
+import { clearDiscrepancyFlags } from './payment-batch-void.hook';
 
 // toCents(10_000) — CLAUDE.md §2.18: selisih di ATAS Rp 10.000 ditandai
 // (bukan >=), tidak pernah diblokir, tidak ada batas nominal.
 const DISCREPANCY_FLAG_THRESHOLD_CENTS = 1_000_000;
 
 type QueryRunner = DataSource | EntityManager;
+
+interface PendingCashOutflowApproval {
+  lineIndex: number;
+  methodIndex: number;
+  accountId: string;
+  amount: number;
+  contextSummary: string;
+}
 
 interface OpenInvoiceRow {
   id: string;
@@ -76,7 +95,15 @@ export interface PaymentDetailLine {
   invoiceType: PaymentInvoiceType;
   invoiceId: string;
   invoiceNumber: string;
+  invoiceDate: string | null;
+  partyId: string | null;
   partyName: string;
+  /**
+   * Sisa faktur SEANDAINYA batch ini tidak ada (sisa sekarang + alokasi baris
+   * ini kalau batch masih POSTED) — titik awal form revisi, karena revisi
+   * membalik alokasi lama sebelum menulis yang baru.
+   */
+  outstandingExcludingBatch: number;
   allocatedAmount: number;
   settledInFull: boolean;
   discrepancyAmount: number;
@@ -124,6 +151,7 @@ export class PaymentsService {
     private readonly stepUpService: StepUpService,
     private readonly voidEngineService: VoidEngineService,
     private readonly printLockService: PrintLockService,
+    private readonly documentReviseService: DocumentReviseService,
   ) {}
 
   /**
@@ -442,95 +470,27 @@ export class PaymentsService {
 
   /**
    * `POST /payments/confirm` (Hari 27, koreksi 26 Sep 2026 — metode per baris
-   * faktur) — satu jurnal balanced per batch: baris kas per akun (diagregasi
-   * lintas SEMUA baris faktur yang memakai akun yang sama) + baris
-   * Piutang/Hutang per faktur + baris Selisih Pembayaran (hanya kalau
-   * operator menandai LUNAS dan nominalnya tidak persis — CLAUDE.md §2.18).
-   * `resolveArAccount()`/`AccountResolverService` dipakai untuk akun
-   * piutang/hutang, TIDAK PERNAH akun default langsung.
+   * faktur) — satu jurnal balanced per batch, disusun
+   * writeLinesAndBuildJournal() (dipakai bersama reviseBatch()).
    */
   async confirm(
     dto: ConfirmPaymentDto,
     user: AuthenticatedUser,
   ): Promise<ConfirmPaymentResult> {
-    for (const line of dto.lines) {
-      for (const method of line.methods) {
-        await this.accountResolverService.assertAccountHasFlag(
-          method.cashAccountId,
-          'is_cash_account',
-          'Kas/Bank',
-        );
-      }
-    }
-
-    // CASH_OUTFLOW (CLAUDE.md §5) — hanya arah PURCHASE (uang keluar). Dicek
-    // DULU di luar transaction (pola sama operational-expenses.service.ts)
-    // supaya authorization_requests baru tidak ikut rollback kalau 412
-    // dilempar. Satu metode belum disetujui -> berhenti di situ; metode
-    // berikutnya yang juga butuh approval baru kelihatan di percobaan retry
-    // selanjutnya (payload {accountId, amount} per baris METODE, diindeks
-    // lineIndex+methodIndex sejak metode pindah ke per baris faktur).
-    const methodsNeedingApproval: {
-      lineIndex: number;
-      methodIndex: number;
-      accountId: string;
-      amount: number;
-      contextSummary: string;
-    }[] = [];
-    if (dto.invoiceType === PaymentInvoiceType.PURCHASE) {
-      const threshold = await this.readCashOutflowThreshold();
-      for (let li = 0; li < dto.lines.length; li++) {
-        const methods = dto.lines[li].methods;
-        for (let mi = 0; mi < methods.length; mi++) {
-          const method = methods[mi];
-          const rows: {
-            requires_outflow_approval: boolean;
-            code: string;
-            name: string;
-          }[] = await this.dataSource.query(
-            `SELECT requires_outflow_approval, code, name FROM chart_of_accounts WHERE id = $1`,
-            [method.cashAccountId],
-          );
-          if (rows[0]?.requires_outflow_approval && method.amount > threshold) {
-            // Kode + nama akun, bukan UUID — supervisor menilai permintaan
-            // dari teks ini apa adanya di Antrian Persetujuan.
-            const contextSummary = `Pengeluaran Kas ${method.amount.toLocaleString('id-ID')} dari akun ${rows[0].code} ${rows[0].name}`;
-            methodsNeedingApproval.push({
-              lineIndex: li,
-              methodIndex: mi,
-              accountId: method.cashAccountId,
-              amount: method.amount,
-              contextSummary,
-            });
-            if (!method.authorizationRequestId) {
-              await this.stepUpService.requireApproval({
-                user,
-                actionType: ActionType.CASH_OUTFLOW,
-                payload: {
-                  accountId: method.cashAccountId,
-                  amount: method.amount,
-                },
-                contextSummary,
-              });
-            }
-          }
-        }
-      }
-    }
+    await this.assertCashAccounts(dto.lines);
+    const pendingApprovals = await this.collectCashOutflowApprovals(
+      dto.invoiceType,
+      dto.lines,
+      user,
+    );
 
     return this.dataSource.transaction(async (manager) => {
-      for (const pending of methodsNeedingApproval) {
-        const method =
-          dto.lines[pending.lineIndex].methods[pending.methodIndex];
-        await this.stepUpService.requireApproval({
-          user,
-          actionType: ActionType.CASH_OUTFLOW,
-          payload: { accountId: pending.accountId, amount: pending.amount },
-          contextSummary: pending.contextSummary,
-          authorizationRequestId: method.authorizationRequestId,
-          manager,
-        });
-      }
+      await this.consumeCashOutflowApprovals(
+        pendingApprovals,
+        dto.lines,
+        user,
+        manager,
+      );
 
       const paymentDate = parseDateOnly(dto.paymentDate);
       const batchNumber = await this.documentCounterService.getNextNumber(
@@ -539,189 +499,24 @@ export class PaymentsService {
         manager,
       );
 
-      // Total batch = Σ semua metode di semua baris faktur (tidak lagi
-      // dicross-check terhadap "total baris" — baris SEKARANG didefinisikan
-      // OLEH metodenya sendiri, bukan angka terpisah).
-      const batchTotalCents = dto.lines.reduce(
-        (sum, l) => sum + l.methods.reduce((s, m) => s + toCents(m.amount), 0),
-        0,
-      );
-
       const paymentBatch = await manager.save(
         PaymentBatch,
         manager.create(PaymentBatch, {
           batchNumber,
           paymentDate: dto.paymentDate,
-          totalAmount: fromCents(batchTotalCents).toFixed(2),
+          totalAmount: fromCents(sumMethodsCents(dto.lines)).toFixed(2),
           notes: dto.notes ?? null,
           createdBy: user.sub,
         }),
       );
 
-      let apAccountId: string | null = null;
-      if (dto.invoiceType === PaymentInvoiceType.PURCHASE) {
-        apAccountId = await this.accountResolverService.resolveSingleActive(
-          'is_payable_account = true',
-          'Hutang Usaha',
-          manager,
-        );
-      }
-
-      const journalLines: PostJournalLineDto[] = [];
-      const savedPayments: Payment[] = [];
-      // Kas diagregasi per akun lintas SEMUA baris faktur -- satu baris
-      // jurnal per akun kas/bank yang dipakai, bukan satu per baris metode
-      // (mencegah jurnal membanjir kalau banyak faktur memakai akun yang sama).
-      const cashCentsByAccount = new Map<string, number>();
-
-      for (const line of dto.lines) {
-        const lineCashCents = line.methods.reduce(
-          (s, m) => s + toCents(m.amount),
-          0,
-        );
-
-        const { outstandingCents } =
-          await this.lockInvoiceAndGetOutstandingCents(
-            dto.invoiceType,
-            line.invoiceId,
-            manager,
-          );
-        if (outstandingCents <= 0) {
-          throw new BadRequestException(
-            `Faktur ${line.invoiceId} sudah lunas — tidak ada sisa untuk dibayar.`,
-          );
-        }
-
-        if (!line.settleInFull && lineCashCents > outstandingCents) {
-          throw new BadRequestException(
-            `Pembayaran (Rp ${fromCents(lineCashCents).toLocaleString('id-ID')}) melebihi sisa faktur (Rp ${fromCents(outstandingCents).toLocaleString('id-ID')}). Tandai lunas dulu kalau memang ingin menutupnya dengan selisih.`,
-          );
-        }
-
-        const clearingCents = line.settleInFull
-          ? outstandingCents
-          : lineCashCents;
-        const discrepancyCents = line.settleInFull
-          ? outstandingCents - lineCashCents
-          : 0;
-
-        let customerId: string | null = null;
-        let partyAccountId: string;
-        if (dto.invoiceType === PaymentInvoiceType.SALES) {
-          const invoiceRow: { customer_id: string }[] = await manager.query(
-            `SELECT customer_id FROM sales_invoices WHERE id = $1`,
-            [line.invoiceId],
-          );
-          customerId = invoiceRow[0].customer_id;
-          const customer = await manager.findOne(Customer, {
-            where: { id: customerId },
-          });
-          if (!customer) {
-            throw new BadRequestException('Pelanggan tidak ditemukan.');
-          }
-          partyAccountId = await this.arAccountResolverService.resolve(
-            customer,
-            manager,
-          );
-          journalLines.push({
-            accountId: partyAccountId,
-            debit: 0,
-            credit: fromCents(clearingCents),
-            customerId,
-            description: `Pelunasan faktur (batch ${batchNumber})`,
-          });
-        } else {
-          partyAccountId = apAccountId as string;
-          journalLines.push({
-            accountId: partyAccountId,
-            debit: fromCents(clearingCents),
-            credit: 0,
-            description: `Pelunasan faktur (batch ${batchNumber})`,
-          });
-        }
-
-        if (discrepancyCents !== 0) {
-          const diffAccountId =
-            await this.accountResolverService.resolveSingleActive(
-              'is_payment_diff_account = true',
-              'Selisih Pembayaran',
-              manager,
-            );
-          // SALES: diff>0 (kurang bayar) -> debit. PURCHASE: diff>0 (kita
-          // bayar kurang) -> credit — polaritas terbalik karena Piutang
-          // (aset) dan Hutang (kewajiban) ada di sisi neraca yang berlawanan
-          // (lihat contoh 4-arah di CLAUDE.md §4 "Selisih Pembayaran").
-          const isDebit =
-            dto.invoiceType === PaymentInvoiceType.SALES
-              ? discrepancyCents > 0
-              : discrepancyCents < 0;
-          const amountAbs = fromCents(Math.abs(discrepancyCents));
-          journalLines.push({
-            accountId: diffAccountId,
-            debit: isDebit ? amountAbs : 0,
-            credit: isDebit ? 0 : amountAbs,
-            customerId,
-            description: `Selisih pembayaran faktur (batch ${batchNumber})`,
-          });
-        }
-
-        const flagged =
-          !!line.settleInFull &&
-          Math.abs(discrepancyCents) > DISCREPANCY_FLAG_THRESHOLD_CENTS;
-        if (flagged) {
-          const table =
-            dto.invoiceType === PaymentInvoiceType.SALES
-              ? SalesInvoice
-              : PurchaseInvoice;
-          await manager.update(table, line.invoiceId, {
-            paymentDiscrepancyFlagged: true,
-          });
-        }
-
-        const savedPayment = await manager.save(
-          Payment,
-          manager.create(Payment, {
-            paymentBatchId: paymentBatch.id,
-            invoiceType: dto.invoiceType,
-            invoiceId: line.invoiceId,
-            allocatedAmount: fromCents(clearingCents).toFixed(2),
-            settledInFull: line.settleInFull ?? false,
-            discrepancyAmount: fromCents(discrepancyCents).toFixed(2),
-          }),
-        );
-
-        savedPayment.methods = await manager.save(
-          PaymentMethod,
-          line.methods.map((m) =>
-            manager.create(PaymentMethod, {
-              paymentId: savedPayment.id,
-              cashAccountId: m.cashAccountId,
-              amount: m.amount.toFixed(2),
-            }),
-          ),
-        );
-        savedPayments.push(savedPayment);
-
-        for (const m of line.methods) {
-          cashCentsByAccount.set(
-            m.cashAccountId,
-            (cashCentsByAccount.get(m.cashAccountId) ?? 0) + toCents(m.amount),
-          );
-        }
-      }
-
-      for (const [cashAccountId, cents] of cashCentsByAccount) {
-        journalLines.push({
-          accountId: cashAccountId,
-          debit:
-            dto.invoiceType === PaymentInvoiceType.SALES ? fromCents(cents) : 0,
-          credit:
-            dto.invoiceType === PaymentInvoiceType.PURCHASE
-              ? fromCents(cents)
-              : 0,
-          description: `Pembayaran batch ${batchNumber}`,
-        });
-      }
+      const { journalLines, payments } = await this.writeLinesAndBuildJournal({
+        paymentBatchId: paymentBatch.id,
+        batchNumber,
+        invoiceType: dto.invoiceType,
+        lines: dto.lines,
+        manager,
+      });
 
       const journalEntry = await this.journalPosterService.post(
         {
@@ -737,10 +532,443 @@ export class PaymentsService {
 
       return {
         paymentBatch,
-        payments: savedPayments,
+        payments,
         journalEntry,
       };
     });
+  }
+
+  /**
+   * `PATCH /payments/:id/revise` — revisi-di-tempat batch pembayaran, pola
+   * sama revisi faktur/retur (CLAUDE.md §2.16a, lewat DocumentReviseService):
+   * nomor batch TETAP, revision_number++, jurnal lama dibalik lalu jurnal
+   * baru diposting dalam SATU transaction, keduanya bertanggal tanggal
+   * pembayaran (pengecualian K2 terhadap §2.2 — VOID tetap bertanggal hari
+   * ini). Jendela = batas backdate (§2.9) atas tanggal pembayaran LAMA.
+   *
+   * Isi batch (tanggal, catatan, baris faktur, metode, tanda lunas) boleh
+   * diganti seluruhnya; yang TIDAK boleh berubah hanya arah pembayaran
+   * (Penerimaan vs Pengeluaran). Gerbang otorisasi memakai yang sudah ada:
+   * PRINTED -> UNLOCK_PRINT intent EDIT; Pengeluaran dari akun
+   * requires_outflow_approval di atas ambang -> CASH_OUTFLOW dievaluasi ULANG
+   * atas nominal baru (kalau tidak, revisi jadi pintu belakang melewatinya).
+   *
+   * Baris payments/payment_methods lama dihapus dan ditulis ulang dalam satu
+   * event revisi (pola sama revisi retur — tidak ada tabel lain yang
+   * merujuknya); jejak lengkapnya tetap di jurnal pembalik + audit_logs.
+   */
+  async reviseBatch(
+    id: string,
+    dto: RevisePaymentDto,
+    user: AuthenticatedUser,
+    authorizationRequestId: string | undefined,
+  ): Promise<ConfirmPaymentResult> {
+    const existing = await this.dataSource.manager.findOne(PaymentBatch, {
+      where: { id },
+    });
+    if (!existing) {
+      throw new BadRequestException('Batch pembayaran tidak ditemukan.');
+    }
+    if (existing.postingStatus === PaymentBatchPostingStatus.VOIDED) {
+      throw new BadRequestException(
+        'Batch pembayaran ini sudah VOID, tidak bisa direvisi.',
+      );
+    }
+    const typeRows: { invoice_type: PaymentInvoiceType }[] =
+      await this.dataSource.query(
+        `SELECT invoice_type FROM payments WHERE payment_batch_id = $1 LIMIT 1`,
+        [id],
+      );
+    if (typeRows[0] && typeRows[0].invoice_type !== dto.invoiceType) {
+      throw new BadRequestException(
+        'Arah pembayaran (penerimaan/pengeluaran) tidak bisa diganti — VOID batch ini lalu buat entri baru.',
+      );
+    }
+
+    await this.assertCashAccounts(dto.lines);
+    const pendingApprovals = await this.collectCashOutflowApprovals(
+      dto.invoiceType,
+      dto.lines,
+      user,
+    );
+
+    await this.printLockService.preflight({
+      table: 'payment_batches',
+      sourceType: 'PAYMENT',
+      documentId: id,
+      documentLabel: existing.batchNumber,
+      intent: 'EDIT',
+      reason: dto.reason,
+      user,
+      authorizationRequestId,
+    });
+
+    await this.dataSource.transaction(async (manager) => {
+      // Kunci baris batch — revisi/VOID lain atas batch yang sama menunggu.
+      const locked: { posting_status: PaymentBatchPostingStatus }[] =
+        await manager.query(
+          `SELECT posting_status FROM payment_batches WHERE id = $1 FOR UPDATE`,
+          [id],
+        );
+      if (locked[0]?.posting_status !== PaymentBatchPostingStatus.POSTED) {
+        throw new BadRequestException(
+          'Batch pembayaran ini sudah VOID, tidak bisa direvisi.',
+        );
+      }
+
+      await this.printLockService.consume({
+        table: 'payment_batches',
+        sourceType: 'PAYMENT',
+        documentId: id,
+        documentLabel: existing.batchNumber,
+        intent: 'EDIT',
+        reason: dto.reason,
+        user,
+        authorizationRequestId,
+        manager,
+      });
+      // consume() SUDAH menaikkan revision_number kalau PRINTED (K4).
+      const wasPrinted =
+        existing.printStatus === PaymentBatchPrintStatus.PRINTED;
+
+      await this.consumeCashOutflowApprovals(
+        pendingApprovals,
+        dto.lines,
+        user,
+        manager,
+      );
+
+      const newPaymentDate = parseDateOnly(dto.paymentDate);
+      await this.documentReviseService.revise({
+        sourceType: 'PAYMENT',
+        sourceId: id,
+        originalDate: parseDateOnly(existing.paymentDate),
+        userId: user.sub,
+        manager,
+        reversalDescription: `Pembalik revisi batch pembayaran ${existing.batchNumber}`,
+        windowExceededMessage:
+          'Pembayaran berumur lebih dari {days} hari tidak bisa direvisi. Gunakan VOID lalu buat entri baru.',
+        applyChanges: async (m): Promise<ApplyChangesResult> => {
+          await clearDiscrepancyFlags(id, m);
+          // payment_methods ikut terhapus (ON DELETE CASCADE).
+          await m.delete(Payment, { paymentBatchId: id });
+          await m.update(PaymentBatch, id, {
+            paymentDate: dto.paymentDate,
+            totalAmount: fromCents(sumMethodsCents(dto.lines)).toFixed(2),
+            notes: dto.notes ?? null,
+          });
+          const { journalLines } = await this.writeLinesAndBuildJournal({
+            paymentBatchId: id,
+            batchNumber: existing.batchNumber,
+            invoiceType: dto.invoiceType,
+            lines: dto.lines,
+            manager: m,
+          });
+          return {
+            repostDate: newPaymentDate,
+            journalDescription:
+              dto.notes ?? `Payment batch ${existing.batchNumber} (revisi)`,
+            journalLines,
+          };
+        },
+      });
+
+      if (!wasPrinted) {
+        await manager.increment(PaymentBatch, { id }, 'revisionNumber', 1);
+      }
+    });
+
+    const detail = await this.findOne(id);
+    const journalEntry = await this.journalPosterService.findActiveEntry(
+      'PAYMENT',
+      id,
+      this.dataSource.manager,
+    );
+    const payments = await this.dataSource.manager.find(Payment, {
+      where: { paymentBatchId: id },
+      relations: { methods: true },
+    });
+    return {
+      paymentBatch: detail.paymentBatch,
+      payments,
+      journalEntry: journalEntry as JournalEntry,
+    };
+  }
+
+  private async assertCashAccounts(
+    lines: ConfirmPaymentLineDto[],
+  ): Promise<void> {
+    for (const line of lines) {
+      for (const method of line.methods) {
+        await this.accountResolverService.assertAccountHasFlag(
+          method.cashAccountId,
+          'is_cash_account',
+          'Kas/Bank',
+        );
+      }
+    }
+  }
+
+  /**
+   * CASH_OUTFLOW (CLAUDE.md §5) — hanya arah PURCHASE (uang keluar). Dicek
+   * DULU di luar transaction (pola sama operational-expenses.service.ts)
+   * supaya authorization_requests baru tidak ikut rollback kalau 412
+   * dilempar. Satu metode belum disetujui -> berhenti di situ; metode
+   * berikutnya yang juga butuh approval baru kelihatan di percobaan retry
+   * selanjutnya (payload {accountId, amount} per baris METODE, diindeks
+   * lineIndex+methodIndex sejak metode pindah ke per baris faktur).
+   */
+  private async collectCashOutflowApprovals(
+    invoiceType: PaymentInvoiceType,
+    lines: ConfirmPaymentLineDto[],
+    user: AuthenticatedUser,
+  ): Promise<PendingCashOutflowApproval[]> {
+    const methodsNeedingApproval: PendingCashOutflowApproval[] = [];
+    if (invoiceType !== PaymentInvoiceType.PURCHASE) {
+      return methodsNeedingApproval;
+    }
+    const threshold = await this.readCashOutflowThreshold();
+    for (let li = 0; li < lines.length; li++) {
+      const methods = lines[li].methods;
+      for (let mi = 0; mi < methods.length; mi++) {
+        const method = methods[mi];
+        const rows: {
+          requires_outflow_approval: boolean;
+          code: string;
+          name: string;
+        }[] = await this.dataSource.query(
+          `SELECT requires_outflow_approval, code, name FROM chart_of_accounts WHERE id = $1`,
+          [method.cashAccountId],
+        );
+        if (rows[0]?.requires_outflow_approval && method.amount > threshold) {
+          // Kode + nama akun, bukan UUID — supervisor menilai permintaan
+          // dari teks ini apa adanya di Antrian Persetujuan.
+          const contextSummary = `Pengeluaran Kas ${method.amount.toLocaleString('id-ID')} dari akun ${rows[0].code} ${rows[0].name}`;
+          methodsNeedingApproval.push({
+            lineIndex: li,
+            methodIndex: mi,
+            accountId: method.cashAccountId,
+            amount: method.amount,
+            contextSummary,
+          });
+          if (!method.authorizationRequestId) {
+            await this.stepUpService.requireApproval({
+              user,
+              actionType: ActionType.CASH_OUTFLOW,
+              payload: {
+                accountId: method.cashAccountId,
+                amount: method.amount,
+              },
+              contextSummary,
+            });
+          }
+        }
+      }
+    }
+    return methodsNeedingApproval;
+  }
+
+  private async consumeCashOutflowApprovals(
+    pending: PendingCashOutflowApproval[],
+    lines: ConfirmPaymentLineDto[],
+    user: AuthenticatedUser,
+    manager: EntityManager,
+  ): Promise<void> {
+    for (const item of pending) {
+      const method = lines[item.lineIndex].methods[item.methodIndex];
+      await this.stepUpService.requireApproval({
+        user,
+        actionType: ActionType.CASH_OUTFLOW,
+        payload: { accountId: item.accountId, amount: item.amount },
+        contextSummary: item.contextSummary,
+        authorizationRequestId: method.authorizationRequestId,
+        manager,
+      });
+    }
+  }
+
+  /**
+   * Menulis baris payments + payment_methods satu batch dan menyusun baris
+   * jurnalnya (dipakai confirm() dan reviseBatch()): baris kas per akun
+   * (diagregasi lintas SEMUA baris faktur yang memakai akun yang sama) +
+   * baris Piutang/Hutang per faktur + baris Selisih Pembayaran (hanya kalau
+   * operator menandai LUNAS dan nominalnya tidak persis — CLAUDE.md §2.18).
+   * `ArAccountResolverService` dipakai untuk akun piutang, TIDAK PERNAH akun
+   * default langsung. Sisa faktur dibaca terkunci (FOR UPDATE) dari baris
+   * payments yang SUDAH ada — revisi menghapus baris lamanya dulu, jadi
+   * alokasi lama batch ini tidak ikut terhitung.
+   */
+  private async writeLinesAndBuildJournal(params: {
+    paymentBatchId: string;
+    batchNumber: string;
+    invoiceType: PaymentInvoiceType;
+    lines: ConfirmPaymentLineDto[];
+    manager: EntityManager;
+  }): Promise<{ journalLines: PostJournalLineDto[]; payments: Payment[] }> {
+    const { paymentBatchId, batchNumber, invoiceType, lines, manager } = params;
+
+    let apAccountId: string | null = null;
+    if (invoiceType === PaymentInvoiceType.PURCHASE) {
+      apAccountId = await this.accountResolverService.resolveSingleActive(
+        'is_payable_account = true',
+        'Hutang Usaha',
+        manager,
+      );
+    }
+
+    const journalLines: PostJournalLineDto[] = [];
+    const savedPayments: Payment[] = [];
+    // Kas diagregasi per akun lintas SEMUA baris faktur -- satu baris
+    // jurnal per akun kas/bank yang dipakai, bukan satu per baris metode
+    // (mencegah jurnal membanjir kalau banyak faktur memakai akun yang sama).
+    const cashCentsByAccount = new Map<string, number>();
+
+    for (const line of lines) {
+      const lineCashCents = line.methods.reduce(
+        (s, m) => s + toCents(m.amount),
+        0,
+      );
+
+      const { outstandingCents } = await this.lockInvoiceAndGetOutstandingCents(
+        invoiceType,
+        line.invoiceId,
+        manager,
+      );
+      if (outstandingCents <= 0) {
+        throw new BadRequestException(
+          `Faktur ${line.invoiceId} sudah lunas — tidak ada sisa untuk dibayar.`,
+        );
+      }
+
+      if (!line.settleInFull && lineCashCents > outstandingCents) {
+        throw new BadRequestException(
+          `Pembayaran (Rp ${fromCents(lineCashCents).toLocaleString('id-ID')}) melebihi sisa faktur (Rp ${fromCents(outstandingCents).toLocaleString('id-ID')}). Tandai lunas dulu kalau memang ingin menutupnya dengan selisih.`,
+        );
+      }
+
+      const clearingCents = line.settleInFull
+        ? outstandingCents
+        : lineCashCents;
+      const discrepancyCents = line.settleInFull
+        ? outstandingCents - lineCashCents
+        : 0;
+
+      let customerId: string | null = null;
+      let partyAccountId: string;
+      if (invoiceType === PaymentInvoiceType.SALES) {
+        const invoiceRow: { customer_id: string }[] = await manager.query(
+          `SELECT customer_id FROM sales_invoices WHERE id = $1`,
+          [line.invoiceId],
+        );
+        customerId = invoiceRow[0].customer_id;
+        const customer = await manager.findOne(Customer, {
+          where: { id: customerId },
+        });
+        if (!customer) {
+          throw new BadRequestException('Pelanggan tidak ditemukan.');
+        }
+        partyAccountId = await this.arAccountResolverService.resolve(
+          customer,
+          manager,
+        );
+        journalLines.push({
+          accountId: partyAccountId,
+          debit: 0,
+          credit: fromCents(clearingCents),
+          customerId,
+          description: `Pelunasan faktur (batch ${batchNumber})`,
+        });
+      } else {
+        partyAccountId = apAccountId as string;
+        journalLines.push({
+          accountId: partyAccountId,
+          debit: fromCents(clearingCents),
+          credit: 0,
+          description: `Pelunasan faktur (batch ${batchNumber})`,
+        });
+      }
+
+      if (discrepancyCents !== 0) {
+        const diffAccountId =
+          await this.accountResolverService.resolveSingleActive(
+            'is_payment_diff_account = true',
+            'Selisih Pembayaran',
+            manager,
+          );
+        // SALES: diff>0 (kurang bayar) -> debit. PURCHASE: diff>0 (kita
+        // bayar kurang) -> credit — polaritas terbalik karena Piutang
+        // (aset) dan Hutang (kewajiban) ada di sisi neraca yang berlawanan
+        // (lihat contoh 4-arah di CLAUDE.md §4 "Selisih Pembayaran").
+        const isDebit =
+          invoiceType === PaymentInvoiceType.SALES
+            ? discrepancyCents > 0
+            : discrepancyCents < 0;
+        const amountAbs = fromCents(Math.abs(discrepancyCents));
+        journalLines.push({
+          accountId: diffAccountId,
+          debit: isDebit ? amountAbs : 0,
+          credit: isDebit ? 0 : amountAbs,
+          customerId,
+          description: `Selisih pembayaran faktur (batch ${batchNumber})`,
+        });
+      }
+
+      const flagged =
+        !!line.settleInFull &&
+        Math.abs(discrepancyCents) > DISCREPANCY_FLAG_THRESHOLD_CENTS;
+      if (flagged) {
+        const table =
+          invoiceType === PaymentInvoiceType.SALES
+            ? SalesInvoice
+            : PurchaseInvoice;
+        await manager.update(table, line.invoiceId, {
+          paymentDiscrepancyFlagged: true,
+        });
+      }
+
+      const savedPayment = await manager.save(
+        Payment,
+        manager.create(Payment, {
+          paymentBatchId,
+          invoiceType,
+          invoiceId: line.invoiceId,
+          allocatedAmount: fromCents(clearingCents).toFixed(2),
+          settledInFull: line.settleInFull ?? false,
+          discrepancyAmount: fromCents(discrepancyCents).toFixed(2),
+        }),
+      );
+
+      savedPayment.methods = await manager.save(
+        PaymentMethod,
+        line.methods.map((m) =>
+          manager.create(PaymentMethod, {
+            paymentId: savedPayment.id,
+            cashAccountId: m.cashAccountId,
+            amount: m.amount.toFixed(2),
+          }),
+        ),
+      );
+      savedPayments.push(savedPayment);
+
+      for (const m of line.methods) {
+        cashCentsByAccount.set(
+          m.cashAccountId,
+          (cashCentsByAccount.get(m.cashAccountId) ?? 0) + toCents(m.amount),
+        );
+      }
+    }
+
+    for (const [cashAccountId, cents] of cashCentsByAccount) {
+      journalLines.push({
+        accountId: cashAccountId,
+        debit: invoiceType === PaymentInvoiceType.SALES ? fromCents(cents) : 0,
+        credit:
+          invoiceType === PaymentInvoiceType.PURCHASE ? fromCents(cents) : 0,
+        description: `Pembayaran batch ${batchNumber}`,
+      });
+    }
+
+    return { journalLines, payments: savedPayments };
   }
 
   /**
@@ -1007,11 +1235,17 @@ export class PaymentsService {
       settled_in_full: boolean;
       discrepancy_amount: string;
       invoice_number: string | null;
+      invoice_date: string | null;
+      invoice_total: string | null;
+      party_id: string | null;
       party_name: string | null;
     }[] = await this.dataSource.query(
       `SELECT p.id, p.invoice_type, p.invoice_id, p.allocated_amount,
               p.settled_in_full, p.discrepancy_amount,
               COALESCE(si.invoice_number, pi.invoice_number) AS invoice_number,
+              COALESCE(si.invoice_date, pi.receipt_date)::text AS invoice_date,
+              COALESCE(si.total_amount, pi.total_amount) AS invoice_total,
+              COALESCE(cust.id, sup.id) AS party_id,
               COALESCE(cust.name, sup.name) AS party_name
        FROM payments p
        LEFT JOIN sales_invoices si ON p.invoice_type = 'SALES' AND si.id = p.invoice_id
@@ -1022,6 +1256,19 @@ export class PaymentsService {
       [id],
     );
 
+    // Satu batch selalu satu arah (lihat findAll), jadi cukup satu jenis.
+    const invoiceType = lineRows[0]?.invoice_type;
+    const invoiceIds = lineRows.map((r) => r.invoice_id);
+    const paidCents = invoiceType
+      ? await this.getAlreadyPaidCents(invoiceType, invoiceIds)
+      : new Map<string, number>();
+    const reducedCents =
+      invoiceType === PaymentInvoiceType.SALES
+        ? await this.getAlreadyReducedBySalesReturnsCents(invoiceIds)
+        : new Map<string, number>();
+    const batchIsPosted =
+      batch.postingStatus === PaymentBatchPostingStatus.POSTED;
+
     return {
       paymentBatch: batch,
       methodsSummary: [...summaryByAccount.values()],
@@ -1030,7 +1277,15 @@ export class PaymentsService {
         invoiceType: r.invoice_type,
         invoiceId: r.invoice_id,
         invoiceNumber: r.invoice_number ?? '-',
+        invoiceDate: r.invoice_date,
+        partyId: r.party_id,
         partyName: r.party_name ?? '-',
+        outstandingExcludingBatch: fromCents(
+          toCents(Number(r.invoice_total ?? 0)) -
+            (paidCents.get(r.invoice_id) ?? 0) -
+            (reducedCents.get(r.invoice_id) ?? 0) +
+            (batchIsPosted ? toCents(Number(r.allocated_amount)) : 0),
+        ),
         allocatedAmount: Number(r.allocated_amount),
         settledInFull: r.settled_in_full,
         discrepancyAmount: Number(r.discrepancy_amount),
@@ -1073,6 +1328,13 @@ function buildPartyLabel(
   const noun =
     invoiceType === PaymentInvoiceType.PURCHASE ? 'supplier' : 'pelanggan';
   return `${partyCount} ${noun}`;
+}
+
+function sumMethodsCents(lines: ConfirmPaymentLineDto[]): number {
+  return lines.reduce(
+    (sum, l) => sum + l.methods.reduce((s, m) => s + toCents(m.amount), 0),
+    0,
+  );
 }
 
 function toCents(value: number): number {

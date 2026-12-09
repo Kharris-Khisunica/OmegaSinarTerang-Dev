@@ -55,6 +55,12 @@ export interface ReviseDocumentParams {
   applyChanges: (manager: EntityManager) => Promise<ApplyChangesResult>;
   /** Deskripsi baris jurnal pembalik, mis. "Pembalik revisi faktur JL/RM01-26090001". */
   reversalDescription: string;
+  /**
+   * Pesan kalau dokumen sudah di luar jendela revisi; `{days}` diganti batas
+   * backdate dari settings. Default menyebut faktur — dokumen lain (mis.
+   * pembayaran) mengirim pesannya sendiri supaya jalan keluarnya tepat.
+   */
+  windowExceededMessage?: string;
 }
 
 export interface ReviseDocumentResult {
@@ -113,6 +119,7 @@ export class DocumentReviseService {
       beforeReverse,
       applyChanges,
       reversalDescription,
+      windowExceededMessage,
     } = params;
 
     // K3: satu titik masuk PeriodLockValidator (§2.9 CLAUDE.md) — TIDAK
@@ -130,7 +137,10 @@ export class DocumentReviseService {
         );
         const maxDays = rows[0] ? Number(rows[0].value) : 2;
         throw new BadRequestException(
-          `Faktur berumur lebih dari ${maxDays} hari tidak bisa direvisi. Gunakan VOID lalu terbitkan faktur baru.`,
+          (
+            windowExceededMessage ??
+            'Faktur berumur lebih dari {days} hari tidak bisa direvisi. Gunakan VOID lalu terbitkan faktur baru.'
+          ).replace('{days}', String(maxDays)),
         );
       }
       throw err;

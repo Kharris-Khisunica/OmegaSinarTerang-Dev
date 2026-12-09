@@ -1,11 +1,14 @@
 <script setup lang="ts">
+import type { PaymentReviseSource } from '~/components/PaymentAllocationForm.vue'
+
 // Detail Pengeluaran Kas (Hari 27) -- header + metode + baris faktur yang
 // dilunasi, plus DocumentActions (kunci cetak §2.16 + VOID §2.13). VOID bisa
 // memicu DUA gerbang step-up independen (UNLOCK_PRINT + VOID_DOCUMENT) --
 // performVoid() di sini adalah salinan pola PERSIS
 // penjualan/faktur/[id]/index.vue (lihat komentar panjang di sana), hanya
-// endpoint yang berbeda. Tidak ada "Ubah" -- pembayaran tidak pernah diedit,
-// koreksi selalu lewat VOID + entri baru (konsisten prinsip append-only).
+// endpoint yang berbeda. "Ubah" = revisi-di-tempat (PATCH /payments/:id/revise,
+// pola §2.16a): nomor batch tetap, jurnal lama dibalik lalu diposting ulang,
+// hanya dalam jendela backdate; sesudah itu koreksi lewat VOID + entri baru.
 definePageMeta({ title: 'Detail Pengeluaran Kas', roles: ['MASTER', 'OPERATOR'] })
 
 type PostingStatus = 'POSTED' | 'VOIDED'
@@ -21,12 +24,17 @@ interface PaymentBatchDetail {
   printCount: number
   revisionNumber: number
   voidReasonNote: string | null
+  notes: string | null
 }
-interface MethodDetail { id: string, cashAccountCode: string, cashAccountName: string, amount: number }
+interface MethodDetail { id: string, cashAccountId: string, cashAccountCode: string, cashAccountName: string, amount: number }
 interface LineDetail {
   id: string
+  invoiceId: string
   invoiceNumber: string
+  invoiceDate: string | null
+  partyId: string | null
   partyName: string
+  outstandingExcludingBatch: number
   allocatedAmount: number
   settledInFull: boolean
   discrepancyAmount: number
@@ -65,9 +73,34 @@ function handlePrint() {
   navigateTo(`/kas-bank/pengeluaran/${batchId}/cetak`)
 }
 
-const unsupportedNotice = ref(false)
-function showUnsupportedNotice() {
-  unsupportedNotice.value = true
+// --- Ubah (revisi-di-tempat) ---------------------------------------------
+const editOpen = ref(false)
+const editSource = ref<PaymentReviseSource | null>(null)
+
+function openEdit(reason = '') {
+  if (!detail.value) return
+  const batch = detail.value.paymentBatch
+  editSource.value = {
+    batchId: batch.id,
+    paymentDate: batch.paymentDate,
+    notes: batch.notes,
+    reason,
+    lines: detail.value.lines.map(l => ({
+      invoiceId: l.invoiceId,
+      invoiceNumber: l.invoiceNumber,
+      invoiceDate: l.invoiceDate,
+      partyId: l.partyId,
+      partyName: l.partyName,
+      outstandingExcludingBatch: l.outstandingExcludingBatch,
+      settledInFull: l.settledInFull,
+      methods: l.methods.map(m => ({ cashAccountId: m.cashAccountId, amount: m.amount }))
+    }))
+  }
+  editOpen.value = true
+}
+async function onRevised() {
+  editOpen.value = false
+  await loadDetail()
 }
 
 // --- VOID --------------------------------------------------------------------
@@ -123,7 +156,7 @@ function handleUnlockPrint(payload: { intent: 'EDIT' | 'VOID', reason: string })
   if (payload.intent === 'VOID') {
     openVoidModal(payload.reason)
   } else {
-    showUnsupportedNotice()
+    openEdit(payload.reason)
   }
 }
 </script>
@@ -269,21 +302,25 @@ function handleUnlockPrint(payload: { intent: 'EDIT' | 'VOID', reason: string })
         :posting-status="detail.paymentBatch.postingStatus"
         :print-status="detail.paymentBatch.printStatus"
         @print="handlePrint"
-        @edit="showUnsupportedNotice"
+        @edit="openEdit()"
         @void="openVoidModal()"
         @unlock-print="handleUnlockPrint"
       />
     </template>
 
     <UModal
-      v-model:open="unsupportedNotice"
-      title="Belum Didukung"
-      description="Pembayaran tidak bisa diedit — VOID batch ini lalu buat entri baru."
+      v-model:open="editOpen"
+      :title="`Revisi ${detail?.paymentBatch.batchNumber ?? ''}`"
+      description="Nomor batch tetap. Jurnal lama dibalik lalu diposting ulang sesuai isi baru."
+      :ui="{ content: 'sm:max-w-4xl' }"
     >
-      <template #footer>
-        <UButton @click="unsupportedNotice = false">
-          Mengerti
-        </UButton>
+      <template #body>
+        <PaymentAllocationForm
+          v-if="editSource"
+          invoice-type="PURCHASE"
+          :revise="editSource"
+          @confirmed="onRevised"
+        />
       </template>
     </UModal>
 

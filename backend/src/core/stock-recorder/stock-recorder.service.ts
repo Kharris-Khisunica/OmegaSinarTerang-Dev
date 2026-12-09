@@ -47,8 +47,25 @@ interface FifoConsumeResult {
  */
 interface ReverseOpts {
   movementDate?: Date;
-  reversalSourceType?: string;
+  reversalSourceType?: ReversalSourceType;
 }
+
+/**
+ * SEMUA source_type yang ditulis reverseIn()/reverseOut() pada movement
+ * pembalik (source_id = movement asal). Satu daftar supaya pemeriksaan
+ * "movement ini sudah dibalik" (mis. getLatestCostBasis) tidak ketinggalan
+ * satu jenis pembalikan — pembalikan baru WAJIB ditambahkan di sini, dan
+ * tipe ReverseOpts.reversalSourceType memaksa itu.
+ *   VOID_REVERSAL      — VOID biasa (default)
+ *   REVISION_REVERSAL  — revisi-di-tempat (paket R6)
+ *   OPENING_CORRECTION — koreksi/tukar saldo awal (scripts/void-opening-balance.ts)
+ */
+export const REVERSAL_SOURCE_TYPES = [
+  'VOID_REVERSAL',
+  'REVISION_REVERSAL',
+  'OPENING_CORRECTION',
+] as const;
+export type ReversalSourceType = (typeof REVERSAL_SOURCE_TYPES)[number];
 
 /**
  * Satu-satunya jalur resmi menulis stok (CLAUDE.md §2.5) — jantung
@@ -525,12 +542,23 @@ export class StockRecorderService {
     manager?: EntityManager,
   ): Promise<number> {
     const runner = manager ?? this.dataSource.manager;
+    // Lot yang movement pembentuknya SUDAH DIBALIK (VOID/revisi/koreksi saldo
+    // awal) bukan harga pokok — barangnya tidak pernah jadi milik toko dengan
+    // harga itu. Lot yang habis TERJUAL tetap dihitung (itu memang harga
+    // pokok terakhir). Hotfix 09 Des 2026: lot saldo awal lama yang dibalik
+    // `tukar` (lot_date lebih baru) mengalahkan lot penggantinya, sehingga
+    // batas jual-rugi §2.17 memakai harga yang salah.
     const rows: { unit_cost: string }[] = await runner.query(
-      `SELECT unit_cost FROM stock_cost_lots
-       WHERE product_id = $1 AND unit_cost > 0
-       ORDER BY lot_date DESC, seq DESC
+      `SELECT l.unit_cost FROM stock_cost_lots l
+       WHERE l.product_id = $1 AND l.unit_cost > 0
+         AND NOT EXISTS (
+           SELECT 1 FROM stock_movements r
+           WHERE r.source_id = l.movement_id
+             AND r.source_type = ANY($2)
+         )
+       ORDER BY l.lot_date DESC, l.seq DESC
        LIMIT 1`,
-      [productId],
+      [productId, REVERSAL_SOURCE_TYPES],
     );
     return rows[0] ? Number(rows[0].unit_cost) : 0;
   }

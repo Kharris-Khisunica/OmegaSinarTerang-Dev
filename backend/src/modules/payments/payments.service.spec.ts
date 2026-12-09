@@ -5,6 +5,7 @@ import { Role } from '../../common/enums/role.enum';
 import { SalesChannel } from '../../common/enums/sales-channel.enum';
 import { AccountResolverService } from '../../core/account-resolver/account-resolver.service';
 import { DocumentCounterService } from '../../core/document-counter/document-counter.service';
+import { DocumentReviseService } from '../../core/document-revise/document-revise.service';
 import { JournalPosterService } from '../../core/journal-poster/journal-poster.service';
 import { PeriodLockValidatorService } from '../../core/period-lock/period-lock-validator.service';
 import { PrintLockService } from '../../core/print-lock/print-lock.service';
@@ -147,6 +148,11 @@ describe('PaymentsService', () => {
       stepUpService,
       voidEngineService,
       printLockService,
+      new DocumentReviseService(
+        journalPosterService,
+        stockRecorderService,
+        periodLockValidatorService,
+      ),
     );
 
     // Self-registrasi hook VOID yang biasanya terjadi lewat OnModuleInit di
@@ -269,7 +275,7 @@ describe('PaymentsService', () => {
         `DELETE FROM journal_entry_lines WHERE journal_entry_id IN (
            SELECT id FROM journal_entries
            WHERE (source_type = 'PAYMENT' AND source_id = ANY($1))
-              OR (source_type = 'VOID_REVERSAL' AND source_id IN (
+              OR (source_type IN ('VOID_REVERSAL', 'REVISION_REVERSAL') AND source_id IN (
                     SELECT id FROM journal_entries WHERE source_type = 'PAYMENT' AND source_id = ANY($1)
                   ))
          )`,
@@ -278,7 +284,7 @@ describe('PaymentsService', () => {
       await dataSource.query(
         `DELETE FROM journal_entries
          WHERE (source_type = 'PAYMENT' AND source_id = ANY($1))
-            OR (source_type = 'VOID_REVERSAL' AND source_id IN (
+            OR (source_type IN ('VOID_REVERSAL', 'REVISION_REVERSAL') AND source_id IN (
                   SELECT id FROM journal_entries WHERE source_type = 'PAYMENT' AND source_id = ANY($1)
                 ))`,
         [createdPaymentBatchIds],
@@ -1518,5 +1524,328 @@ describe('PaymentsService', () => {
       undefined,
     );
     expect(voidResult.paymentBatch.postingStatus).toBe('VOIDED');
+  });
+
+  describe('reviseBatch (revisi-di-tempat)', () => {
+    async function customerArBalance(customerId: string): Promise<number> {
+      const rows: { balance: string | null }[] = await dataSource.query(
+        `SELECT SUM(jel.debit_amount - jel.credit_amount) AS balance
+         FROM journal_entry_lines jel
+         JOIN chart_of_accounts coa ON coa.id = jel.account_id
+         WHERE jel.customer_id = $1 AND coa.is_receivable_account = true`,
+        [customerId],
+      );
+      return Number(rows[0]?.balance ?? 0);
+    }
+
+    async function outstandingOf(
+      customerId: string,
+      invoiceId: string,
+    ): Promise<number | undefined> {
+      const open = await service.findOpenInvoicesList({
+        invoiceType: PaymentInvoiceType.SALES,
+        partyId: customerId,
+      });
+      return open.invoices.find((i) => i.invoiceId === invoiceId)?.outstanding;
+    }
+
+    it('ganti nominal + tambah faktur: nomor tetap, revisi ke-1, piutang & sisa faktur mengikuti isi baru', async () => {
+      const customerId = await createTestCustomer();
+      const salesmanId = await createTestSalesman();
+      const invA = await createTestSalesInvoice({
+        customerId,
+        salesmanId,
+        totalAmount: 1_000_000,
+      });
+      const invB = await createTestSalesInvoice({
+        customerId,
+        salesmanId,
+        totalAmount: 500_000,
+      });
+      const created = await service.confirm(
+        {
+          invoiceType: PaymentInvoiceType.SALES,
+          paymentDate: daysAgoIso(0),
+          lines: [
+            {
+              invoiceId: invA.id,
+              methods: [{ cashAccountId, amount: 400_000 }],
+            },
+          ],
+        },
+        masterUser,
+      );
+      createdPaymentBatchIds.push(created.paymentBatch.id);
+      expect(await customerArBalance(customerId)).toBeCloseTo(-400_000, 2);
+
+      const revised = await service.reviseBatch(
+        created.paymentBatch.id,
+        {
+          invoiceType: PaymentInvoiceType.SALES,
+          paymentDate: daysAgoIso(1),
+          notes: 'koreksi nominal',
+          lines: [
+            {
+              invoiceId: invA.id,
+              methods: [
+                { cashAccountId, amount: 600_000 },
+                { cashAccountId: transferAccountId, amount: 100_000 },
+              ],
+            },
+            {
+              invoiceId: invB.id,
+              settleInFull: true,
+              methods: [{ cashAccountId, amount: 500_000 }],
+            },
+          ],
+        },
+        masterUser,
+        undefined,
+      );
+
+      expect(revised.paymentBatch.batchNumber).toBe(
+        created.paymentBatch.batchNumber,
+      );
+      expect(revised.paymentBatch.revisionNumber).toBe(1);
+      expect(revised.paymentBatch.paymentDate).toBe(daysAgoIso(1));
+      expect(Number(revised.paymentBatch.totalAmount)).toBe(1_200_000);
+      expect(revised.payments).toHaveLength(2);
+
+      // Titik awal form revisi: sisa faktur seandainya batch ini tidak ada.
+      const detail = await service.findOne(created.paymentBatch.id);
+      const lineA = detail.lines.find((l) => l.invoiceId === invA.id);
+      const lineB = detail.lines.find((l) => l.invoiceId === invB.id);
+      expect(lineA?.outstandingExcludingBatch).toBe(1_000_000);
+      expect(lineB?.outstandingExcludingBatch).toBe(500_000);
+      expect(lineA?.partyId).toBe(customerId);
+      expect(lineA?.invoiceDate).toBe(invA.invoiceDate);
+      expect(revised.journalEntry.entryDate).toBeTruthy();
+
+      // Jurnal lama dibalik penuh, yang baru menggantikan — saldo piutang
+      // pelanggan = -(alokasi baru), bukan akumulasi lama + baru.
+      expect(await customerArBalance(customerId)).toBeCloseTo(-1_200_000, 2);
+      expect(await outstandingOf(customerId, invA.id)).toBe(300_000);
+      expect(await outstandingOf(customerId, invB.id)).toBeUndefined();
+
+      const reversal: { entry_date: string; is_reversal: boolean }[] =
+        await dataSource.query(
+          `SELECT entry_date::text AS entry_date, is_reversal FROM journal_entries
+           WHERE source_type = 'REVISION_REVERSAL'
+             AND source_id IN (SELECT id FROM journal_entries WHERE source_type = 'PAYMENT' AND source_id = $1)`,
+          [created.paymentBatch.id],
+        );
+      expect(reversal).toHaveLength(1);
+      // Pembalik bertanggal tanggal pembayaran LAMA (pengecualian K2).
+      expect(reversal[0].entry_date).toBe(daysAgoIso(0));
+
+      // VOID sesudah revisi membalik jurnal AKTIF (hasil revisi) — piutang
+      // kembali nol dan sisa faktur pulih.
+      await service.voidBatch(
+        created.paymentBatch.id,
+        { reasonCode: 'SALAH_INPUT', reasonNote: 'Uji VOID sesudah revisi' },
+        masterUser,
+        undefined,
+        undefined,
+      );
+      expect(await customerArBalance(customerId)).toBeCloseTo(0, 2);
+      expect(await outstandingOf(customerId, invA.id)).toBe(1_000_000);
+      expect(await outstandingOf(customerId, invB.id)).toBe(500_000);
+    });
+
+    it('tanda selisih dari alokasi lama diturunkan kalau revisi membayar pas', async () => {
+      const customerId = await createTestCustomer();
+      const salesmanId = await createTestSalesman();
+      const invoice = await createTestSalesInvoice({
+        customerId,
+        salesmanId,
+        totalAmount: 2_000_000,
+      });
+      const created = await service.confirm(
+        {
+          invoiceType: PaymentInvoiceType.SALES,
+          paymentDate: daysAgoIso(0),
+          lines: [
+            {
+              invoiceId: invoice.id,
+              settleInFull: true,
+              methods: [{ cashAccountId, amount: 1_950_000 }],
+            },
+          ],
+        },
+        masterUser,
+      );
+      createdPaymentBatchIds.push(created.paymentBatch.id);
+      const before = await dataSource
+        .getRepository(SalesInvoice)
+        .findOne({ where: { id: invoice.id } });
+      expect(before?.paymentDiscrepancyFlagged).toBe(true);
+
+      await service.reviseBatch(
+        created.paymentBatch.id,
+        {
+          invoiceType: PaymentInvoiceType.SALES,
+          paymentDate: daysAgoIso(0),
+          lines: [
+            {
+              invoiceId: invoice.id,
+              settleInFull: true,
+              methods: [{ cashAccountId, amount: 2_000_000 }],
+            },
+          ],
+        },
+        masterUser,
+        undefined,
+      );
+      const after = await dataSource
+        .getRepository(SalesInvoice)
+        .findOne({ where: { id: invoice.id } });
+      expect(after?.paymentDiscrepancyFlagged).toBe(false);
+      expect(await customerArBalance(customerId)).toBeCloseTo(-2_000_000, 2);
+    });
+
+    it('sudah dicetak -> 412 UNLOCK_PRINT; setelah disetujui -> sukses, revisi ke-1', async () => {
+      const customerId = await createTestCustomer();
+      const salesmanId = await createTestSalesman();
+      const invoice = await createTestSalesInvoice({
+        customerId,
+        salesmanId,
+        totalAmount: 800_000,
+      });
+      const created = await service.confirm(
+        {
+          invoiceType: PaymentInvoiceType.SALES,
+          paymentDate: daysAgoIso(0),
+          lines: [
+            {
+              invoiceId: invoice.id,
+              methods: [{ cashAccountId, amount: 300_000 }],
+            },
+          ],
+        },
+        masterUser,
+      );
+      createdPaymentBatchIds.push(created.paymentBatch.id);
+      await service.registerPrint(created.paymentBatch.id);
+
+      const dto = {
+        invoiceType: PaymentInvoiceType.SALES,
+        paymentDate: daysAgoIso(0),
+        reason: 'Nominal salah ketik',
+        lines: [
+          {
+            invoiceId: invoice.id,
+            methods: [{ cashAccountId, amount: 350_000 }],
+          },
+        ],
+      };
+      let stepUpBody: StepUpRequiredBody | undefined;
+      try {
+        await service.reviseBatch(
+          created.paymentBatch.id,
+          dto,
+          operatorUser,
+          undefined,
+        );
+        throw new Error('Seharusnya melempar 412 (batal cetak dulu).');
+      } catch (err) {
+        expect(err).toBeInstanceOf(HttpException);
+        expect((err as HttpException).getStatus()).toBe(412);
+        stepUpBody = (err as HttpException).getResponse() as StepUpRequiredBody;
+      }
+      await authorizationRequestsService.approve(
+        stepUpBody.authorizationRequestId,
+        supervisorUser,
+      );
+
+      const revised = await service.reviseBatch(
+        created.paymentBatch.id,
+        dto,
+        operatorUser,
+        stepUpBody.authorizationRequestId,
+      );
+      expect(revised.paymentBatch.revisionNumber).toBe(1);
+      expect(await customerArBalance(customerId)).toBeCloseTo(-350_000, 2);
+    });
+
+    it('ditolak: batch VOID, arah diganti, dan tanggal pembayaran di luar jendela backdate', async () => {
+      const customerId = await createTestCustomer();
+      const salesmanId = await createTestSalesman();
+      const invoice = await createTestSalesInvoice({
+        customerId,
+        salesmanId,
+        totalAmount: 600_000,
+      });
+      const lines = [
+        {
+          invoiceId: invoice.id,
+          methods: [{ cashAccountId, amount: 100_000 }],
+        },
+      ];
+      const created = await service.confirm(
+        {
+          invoiceType: PaymentInvoiceType.SALES,
+          paymentDate: daysAgoIso(0),
+          lines,
+        },
+        masterUser,
+      );
+      createdPaymentBatchIds.push(created.paymentBatch.id);
+
+      await expect(
+        service.reviseBatch(
+          created.paymentBatch.id,
+          {
+            invoiceType: PaymentInvoiceType.PURCHASE,
+            paymentDate: daysAgoIso(0),
+            lines,
+          },
+          masterUser,
+          undefined,
+        ),
+      ).rejects.toThrow(/Arah pembayaran/);
+
+      await dataSource.query(
+        `UPDATE payment_batches SET payment_date = $2 WHERE id = $1`,
+        [created.paymentBatch.id, daysAgoIso(30)],
+      );
+      await expect(
+        service.reviseBatch(
+          created.paymentBatch.id,
+          {
+            invoiceType: PaymentInvoiceType.SALES,
+            paymentDate: daysAgoIso(0),
+            lines,
+          },
+          masterUser,
+          undefined,
+        ),
+      ).rejects.toThrow(/Pembayaran berumur lebih dari \d+ hari.*VOID/);
+      // Gagal di jendela -> tidak ada yang berubah.
+      expect(await customerArBalance(customerId)).toBeCloseTo(-100_000, 2);
+
+      await dataSource.query(
+        `UPDATE payment_batches SET payment_date = $2 WHERE id = $1`,
+        [created.paymentBatch.id, daysAgoIso(0)],
+      );
+      await service.voidBatch(
+        created.paymentBatch.id,
+        { reasonCode: 'SALAH_INPUT', reasonNote: 'Uji tolak revisi' },
+        masterUser,
+        undefined,
+        undefined,
+      );
+      await expect(
+        service.reviseBatch(
+          created.paymentBatch.id,
+          {
+            invoiceType: PaymentInvoiceType.SALES,
+            paymentDate: daysAgoIso(0),
+            lines,
+          },
+          masterUser,
+          undefined,
+        ),
+      ).rejects.toThrow(/sudah VOID/);
+    });
   });
 });

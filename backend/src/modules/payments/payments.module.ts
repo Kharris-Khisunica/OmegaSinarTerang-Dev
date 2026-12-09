@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { AccountResolverModule } from '../../core/account-resolver/account-resolver.module';
 import { DocumentCounterModule } from '../../core/document-counter/document-counter.module';
+import { DocumentReviseModule } from '../../core/document-revise/document-revise.module';
 import { JournalPosterModule } from '../../core/journal-poster/journal-poster.module';
 import { PrintLockModule } from '../../core/print-lock/print-lock.module';
 import { ReceivablesModule } from '../../core/receivables/receivables.module';
@@ -27,6 +28,8 @@ import { PaymentsService } from './payments.service';
   imports: [
     AccountResolverModule,
     DocumentCounterModule,
+    // Revisi-di-tempat batch pembayaran (PATCH /payments/:id/revise).
+    DocumentReviseModule,
     JournalPosterModule,
     PrintLockModule,
     ReceivablesModule,

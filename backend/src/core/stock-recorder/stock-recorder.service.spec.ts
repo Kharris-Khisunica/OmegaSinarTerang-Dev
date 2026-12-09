@@ -499,6 +499,99 @@ describe('StockRecorderService', () => {
     expect(basis).toBe(2000);
   });
 
+  it.each([
+    'VOID_REVERSAL',
+    'REVISION_REVERSAL',
+    'OPENING_CORRECTION',
+  ] as const)(
+    'getLatestCostBasis MELEWATI lot yang movement-nya sudah dibalik (%s), walau lot_date-nya lebih baru — hotfix 09 Des 2026',
+    async (reversalSourceType) => {
+      const productId = await createTestProduct(
+        `Produk Dibalik ${reversalSourceType}`,
+      );
+      const recordIn = (unitCost: number, date: string) =>
+        dataSource.transaction((manager) =>
+          service.recordIn(
+            {
+              productId,
+              warehouseId: storeWarehouseId,
+              qtyBaseUnit: 10,
+              unitCost,
+              lotDate: new Date(date),
+              movementDate: new Date(date),
+              movementType: StockMovementType.OPENING,
+              sourceType: 'OPENING_BALANCE',
+              createdBy: userId,
+            },
+            manager,
+          ),
+        );
+
+      // Lot AKTIF yang lebih lama (pengganti hasil tukar/koreksi).
+      await recordIn(2906.25, '2026-09-01');
+      // Lot LEBIH BARU yang dibalik — dulu mengalahkan lot aktif di atas.
+      const reversed = await recordIn(2968.75, '2026-12-08');
+      await dataSource.transaction((manager) =>
+        service.reverseIn(reversed.id, userId, manager, {
+          reversalSourceType,
+        }),
+      );
+
+      const basis = await dataSource.transaction((manager) =>
+        service.getLatestCostBasis(productId, manager),
+      );
+      expect(basis).toBe(2906.25);
+    },
+  );
+
+  it('getLatestCostBasis TETAP menghitung lot terbaru yang sudah habis TERJUAL (bukan dibalik)', async () => {
+    const productId = await createTestProduct('Produk Habis Terjual');
+    for (const [unitCost, date] of [
+      [1000, '2026-08-01'],
+      [1200, '2026-08-10'],
+    ] as const) {
+      await dataSource.transaction((manager) =>
+        service.recordIn(
+          {
+            productId,
+            warehouseId: storeWarehouseId,
+            qtyBaseUnit: 5,
+            unitCost,
+            lotDate: new Date(date),
+            movementDate: new Date(date),
+            movementType: StockMovementType.PURCHASE,
+            supplierId,
+            sourceType: 'PURCHASE_INVOICE',
+            sourceId: null,
+            createdBy: userId,
+          },
+          manager,
+        ),
+      );
+    }
+    // Habiskan kedua lot lewat penjualan sungguhan (FIFO).
+    await dataSource.transaction((manager) =>
+      service.recordOut(
+        {
+          productId,
+          warehouseId: storeWarehouseId,
+          qtyBaseUnit: 10,
+          movementDate: new Date('2026-08-15'),
+          movementType: StockMovementType.SALE,
+          sourceType: 'SALES_INVOICE',
+          sourceId: null,
+          createdBy: userId,
+        },
+        manager,
+      ),
+    );
+
+    const basis = await dataSource.transaction((manager) =>
+      service.getLatestCostBasis(productId, manager),
+    );
+    expect(basis).toBe(1200);
+  });
+
   it('formatQtyBreakdown(255, 1 DUS = 20 PCS) -> "12 DUS 15 PCS"', async () => {
     const productId = await createTestProduct('Produk Breakdown', [
       { unitName: 'DUS', qtyInBaseUnit: 20, level: 1 },
