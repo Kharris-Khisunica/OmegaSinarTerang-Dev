@@ -35,6 +35,9 @@ import { StockMovementType } from '../modules/stock/entities/stock-movement.enti
  *
  * Koreksi SATU barang (hotfix 09 Des 2026, lihat correctProduct()):
  *   node dist/scripts/void-opening-balance.js koreksi <kode_produk> --lot 39@206500 --lot 789@257000 --user <username_master> --reason "<alasan>" [--execute]
+ *
+ * Tukar qty+harga saldo awal DUA barang (hotfix 09 Des 2026, lihat swapProducts()):
+ *   node dist/scripts/void-opening-balance.js tukar <kode_produk_A> <kode_produk_B> --user <username_master> --reason "<alasan>" [--execute]
  */
 
 interface EntryRow {
@@ -72,10 +75,12 @@ interface LineRow {
 
 const REASON_CODE = 'DUPLIKAT_SALDO_AWAL';
 const CORRECTION_DESCRIPTION_PREFIX = 'Koreksi Saldo Awal';
+const SWAP_DESCRIPTION_PREFIX = 'Tukar Saldo Awal';
 
 function parseArgs(argv: string[]): {
   command: string | undefined;
   target: string | undefined;
+  target2: string | undefined;
   user: string | undefined;
   reason: string | undefined;
   execute: boolean;
@@ -90,15 +95,27 @@ function parseArgs(argv: string[]): {
   const lots: string[] = [];
   let unit: string | undefined;
   let oldValue: string | undefined;
+  const positional: string[] = [];
   for (let i = 0; i < rest.length; i++) {
-    if (rest[i] === '--user') user = rest[++i];
+    if (!rest[i].startsWith('--')) positional.push(rest[i]);
+    else if (rest[i] === '--user') user = rest[++i];
     else if (rest[i] === '--reason') reason = rest[++i];
     else if (rest[i] === '--execute') execute = true;
     else if (rest[i] === '--lot') lots.push(rest[++i]);
     else if (rest[i] === '--satuan') unit = rest[++i];
     else if (rest[i] === '--nilai-lama') oldValue = rest[++i];
   }
-  return { command, target, user, reason, execute, lots, unit, oldValue };
+  return {
+    command,
+    target,
+    target2: positional[0],
+    user,
+    reason,
+    execute,
+    lots,
+    unit,
+    oldValue,
+  };
 }
 
 async function resolveMasterUser(
@@ -392,23 +409,278 @@ async function voidEntry(
   });
 }
 
+// --- Koreksi / tukar per barang (hotfix 09 Des 2026) -------------------------
+//
+// SEMUANYA bertanggal settings.opening_balance_date, BUKAN hari ini —
+// keputusan user 09 Des 2026, pengecualian tertulis terhadap §2.2 (pola sama
+// revisi K2): ini koreksi saldo awal itu sendiri, jadi kartu stok & buku besar
+// Persediaan harus benar sejak hari pertama, bukan dobel sampai hari koreksi.
+// Lot lama WAJIB belum terpakai (reverseIn juga menolak kalau sudah terjual).
+
+interface ProductWithUnit {
+  id: string;
+  code: string;
+  display_name: string;
+  base_unit: string;
+  unit: { name: string; factor: number };
+}
+
+type OpeningLotRow = MovementRow & { lot_id: string | null };
+
+/** Lot lama yang sudah direkonstruksi ke angka yang DIKETIK di Excel. */
+interface OldLot {
+  row: OpeningLotRow;
+  qtyBase: number;
+  qtyInUnit: number;
+  price: number;
+  valueCents: number;
+}
+
+interface NewLot {
+  qty: number;
+  price: number;
+  qtyBaseUnit: number;
+  unitCost: number;
+  valueCents: number;
+}
+
+async function resolveOpeningDate(
+  periodLock: PeriodLockValidatorService,
+  manager: EntityManager,
+): Promise<{ date: Date; label: string }> {
+  const rows: { value: string }[] = await manager.query(
+    `SELECT value FROM settings WHERE key = 'opening_balance_date'`,
+  );
+  if (!rows[0]?.value) {
+    throw new Error('settings.opening_balance_date belum diisi.');
+  }
+  const [y, mo, d] = rows[0].value.split('-').map(Number);
+  const date = new Date(Date.UTC(y, mo - 1, d));
+  await periodLock.assertOpeningBalanceDate(date, manager);
+  return { date, label: rows[0].value };
+}
+
+// Default satuan terbesar — sama dengan import Excel saldo awal.
+async function loadProductWithUnit(
+  code: string,
+  unitName: string | undefined,
+  manager: EntityManager,
+): Promise<ProductWithUnit> {
+  const products: Omit<ProductWithUnit, 'unit'>[] = await manager.query(
+    `SELECT id, code, display_name, base_unit FROM products WHERE code = $1`,
+    [code],
+  );
+  const product = products[0];
+  if (!product) throw new Error(`Produk "${code}" tidak ditemukan.`);
+
+  const conversions: { unit_name: string; qty_in_base_unit: string }[] =
+    await manager.query(
+      `SELECT unit_name, qty_in_base_unit FROM product_unit_conversions WHERE product_id = $1`,
+      [product.id],
+    );
+  const units = [
+    { name: product.base_unit, factor: 1 },
+    ...conversions.map((c) => ({
+      name: c.unit_name,
+      factor: Number(c.qty_in_base_unit),
+    })),
+  ].sort((a, b) => b.factor - a.factor);
+  const unit = unitName
+    ? units.find(
+        (u) => u.name.trim().toLowerCase() === unitName.trim().toLowerCase(),
+      )
+    : units[0];
+  if (!unit) {
+    throw new Error(
+      `Satuan "${unitName}" tidak dikenal untuk ${code} (pilihan: ${units.map((u) => u.name).join(', ')}).`,
+    );
+  }
+  return { ...product, unit };
+}
+
 /**
- * Koreksi SATU barang di Saldo Awal (hotfix 09 Des 2026): lot saldo awal
- * barang itu dibalik, lalu dibentuk ulang menjadi satu atau lebih lot baru
- * (mis. harga berubah: 39 @206.500 + 789 @257.000 menggantikan 828 @257.000).
+ * Tepat SATU lot saldo awal aktif (belum dibalik) dan belum terpakai, lalu
+ * direkonstruksi ke angka yang diketik: nilai jurnal = qty × harga ketik
+ * (lineValue), BUKAN qty_base × unit_cost yang membawa sisa pembulatan 4
+ * desimal. Harga ketik = unit_cost × isi satuan, dibulatkan ke rupiah.
+ */
+async function loadOldLot(
+  product: ProductWithUnit,
+  oldValueOverride: string | undefined,
+  manager: EntityManager,
+): Promise<OldLot> {
+  const rows: OpeningLotRow[] = await manager.query(
+    `SELECT sm.id, sm.product_id, p.display_name AS product_name,
+            sm.warehouse_id, sm.qty_base_unit, sm.unit_cost,
+            lot.id AS lot_id, lot.qty_in, lot.qty_remaining,
+            false AS already_reversed
+       FROM stock_movements sm
+       JOIN products p ON p.id = sm.product_id
+       LEFT JOIN stock_cost_lots lot ON lot.movement_id = sm.id
+      WHERE sm.source_type = 'OPENING_BALANCE'
+        AND sm.product_id = $1
+        AND sm.qty_base_unit > 0
+        AND NOT EXISTS (SELECT 1 FROM stock_movements r
+                         WHERE r.source_id = sm.id
+                           AND r.source_type IN ('VOID_REVERSAL', 'OPENING_CORRECTION'))
+      ORDER BY sm.created_at
+      FOR UPDATE OF sm`,
+    [product.id],
+  );
+  if (rows.length === 0) {
+    throw new Error(`Produk ${product.code} tidak punya lot saldo awal aktif.`);
+  }
+  if (rows.length > 1) {
+    throw new Error(
+      `Produk ${product.code} punya ${rows.length} lot saldo awal aktif — harus tepat satu. Hubungi developer.`,
+    );
+  }
+  const row = rows[0];
+  if (row.qty_in === null || Number(row.qty_in) !== Number(row.qty_remaining)) {
+    throw new Error(
+      `Lot saldo awal ${product.code} sudah terpakai (sisa ${row.qty_remaining ?? '-'} dari ${row.qty_in ?? '-'}). Tidak bisa dikoreksi — hubungi developer.`,
+    );
+  }
+
+  const qtyBase = Number(row.qty_base_unit);
+  const qtyInUnit = qtyBase / product.unit.factor;
+  const price = Math.round(Number(row.unit_cost) * product.unit.factor);
+  let valueCents: number;
+  if (oldValueOverride !== undefined) {
+    valueCents = Math.round(Number(oldValueOverride) * 100);
+    if (!Number.isFinite(valueCents) || valueCents <= 0) {
+      throw new Error(`--nilai-lama "${oldValueOverride}" tidak valid.`);
+    }
+  } else {
+    if (Math.abs(qtyInUnit - Math.round(qtyInUnit)) > 1e-6) {
+      throw new Error(
+        `Qty lot lama ${product.code} (${qtyBase} ${product.base_unit}) bukan kelipatan ${product.unit.name}` +
+          ` — untuk "koreksi" isi --nilai-lama <rupiah> sesuai nilai baris Excel lama.`,
+      );
+    }
+    valueCents = Math.round(Math.round(qtyInUnit) * price * 100);
+  }
+  const derivedCents = Math.round(qtyBase * Number(row.unit_cost) * 100);
+  const toleranceCents = Math.round((qtyBase * 0.0001 + 0.01) * 100) + 1;
+  if (Math.abs(valueCents - derivedCents) > toleranceCents) {
+    throw new Error(
+      `Nilai lot lama ${product.code} Rp ${rp(valueCents / 100)} tidak cocok dengan qty × harga pokok lot (Rp ${rp(derivedCents / 100)}). Periksa --nilai-lama.`,
+    );
+  }
+  return { row, qtyBase, qtyInUnit, price, valueCents };
+}
+
+function buildNewLot(
+  qty: number,
+  price: number,
+  unit: { factor: number },
+): NewLot {
+  return {
+    qty,
+    price,
+    qtyBaseUnit: round4(qty * unit.factor),
+    unitCost: round4(price / unit.factor),
+    valueCents: Math.round(qty * price * 100),
+  };
+}
+
+async function recordNewLots(
+  stockRecorder: StockRecorderService,
+  product: ProductWithUnit,
+  warehouseId: string,
+  lots: NewLot[],
+  openingDate: Date,
+  userId: string,
+  manager: EntityManager,
+): Promise<string[]> {
+  const ids: string[] = [];
+  for (const l of lots) {
+    const movement = await stockRecorder.recordIn(
+      {
+        productId: product.id,
+        warehouseId,
+        qtyBaseUnit: l.qtyBaseUnit,
+        unitCost: l.unitCost,
+        lotDate: openingDate,
+        movementDate: openingDate,
+        movementType: StockMovementType.OPENING,
+        sourceType: 'OPENING_BALANCE',
+        createdBy: userId,
+      },
+      manager,
+    );
+    ids.push(movement.id);
+  }
+  return ids;
+}
+
+function equityPlugLine(
+  equityAccountId: string,
+  diffCents: number,
+  label: string,
+): PostJournalLineDto[] {
+  if (diffCents === 0) return [];
+  return [
+    {
+      accountId: equityAccountId,
+      debit: diffCents < 0 ? Math.abs(diffCents) / 100 : 0,
+      credit: diffCents > 0 ? diffCents / 100 : 0,
+      description: `Saldo awal — penyeimbang Modal (${label})`,
+    },
+  ];
+}
+
+function printJournalPreview(
+  lines: PostJournalLineDto[],
+  accountNames: Map<string, string>,
+): void {
+  console.log('\n  Jurnal (tanggal saldo awal):');
+  for (const l of lines) {
+    console.log(
+      `    ${(accountNames.get(l.accountId) ?? l.accountId).padEnd(36)} D ${rp(l.debit).padStart(18)}  K ${rp(l.credit).padStart(18)}  ${l.description ?? ''}`,
+    );
+  }
+}
+
+async function loadAccounts(
+  accountResolver: AccountResolverService,
+  manager: EntityManager,
+): Promise<{
+  inventoryAccountId: string;
+  equityAccountId: string;
+  names: Map<string, string>;
+}> {
+  const inventoryAccountId = await accountResolver.resolveSingleActive(
+    'is_inventory_account = true',
+    'Persediaan',
+    manager,
+  );
+  const equityAccountId = await accountResolver.resolveSingleActive(
+    'is_opening_balance_equity_account = true',
+    'Modal (penyeimbang saldo awal)',
+    manager,
+  );
+  const rows: { id: string; code: string; name: string }[] =
+    await manager.query(
+      `SELECT id, code, name FROM chart_of_accounts WHERE id = ANY($1)`,
+      [[inventoryAccountId, equityAccountId]],
+    );
+  const names = new Map(rows.map((r) => [r.id, `${r.code} ${r.name}`]));
+  return { inventoryAccountId, equityAccountId, names };
+}
+
+function assertReason(reason: string | undefined, usage: string): string {
+  if (!reason || reason.trim().length < 10) throw new Error(usage);
+  return reason;
+}
+
+/**
+ * koreksi: lot saldo awal SATU barang dibalik lalu dibentuk ulang menjadi
+ * satu atau lebih lot baru (mis. harga berubah: 39 @206.500 + 789 @257.000
+ * menggantikan 828 @257.000). Lot baru urut sesuai urutan --lot (yang pertama
+ * dijual lebih dulu, FIFO). Total qty lot baru WAJIB sama dengan qty lama.
  *
- * SEMUANYA bertanggal settings.opening_balance_date, BUKAN hari ini —
- * keputusan user 09 Des 2026, pengecualian tertulis terhadap §2.2 (pola sama
- * revisi K2): ini koreksi saldo awal itu sendiri, jadi kartu stok & buku besar
- * Persediaan harus benar sejak hari pertama, bukan dobel sampai hari koreksi.
- *
- * Satu jurnal (source_type OPENING_BALANCE, tanggal saldo awal):
- *   Persediaan (K) nilai lot lama
- *   Persediaan (D) nilai lot baru
- *   Modal penyeimbang (D/K) selisihnya
- * Lot baru urut sesuai urutan --lot (yang pertama dijual lebih dulu, FIFO).
- * Total qty lot baru WAJIB sama dengan qty lot lama. Lot lama WAJIB belum
- * terpakai (reverseIn menolak kalau sudah terjual).
+ * Jurnal: Persediaan (D) nilai baru / Persediaan (K) nilai lama / Modal selisih.
  */
 async function correctProduct(
   dataSource: DataSource,
@@ -418,145 +690,17 @@ async function correctProduct(
   accountResolver: AccountResolverService,
   args: ReturnType<typeof parseArgs>,
 ): Promise<void> {
-  const {
-    target: productCode,
-    user,
-    reason,
-    execute,
-    lots,
-    unit,
-    oldValue,
-  } = args;
-  if (
-    !productCode ||
-    !user ||
-    !reason ||
-    reason.trim().length < 10 ||
-    lots.length === 0
-  ) {
-    throw new Error(
-      'Pemakaian: koreksi <kode_produk> --lot <qty>@<harga> [--lot <qty>@<harga> ...] [--satuan <nama>] [--nilai-lama <rupiah>] --user <username_master> --reason "<alasan, min. 10 karakter>" [--execute]',
-    );
-  }
+  const usage =
+    'Pemakaian: koreksi <kode_produk> --lot <qty>@<harga> [--lot <qty>@<harga> ...] [--satuan <nama>] [--nilai-lama <rupiah>] --user <username_master> --reason "<alasan, min. 10 karakter>" [--execute]';
+  const { target: productCode, user, execute, lots, unit, oldValue } = args;
+  if (!productCode || !user || lots.length === 0) throw new Error(usage);
+  const reason = assertReason(args.reason, usage);
 
   await dataSource.transaction(async (manager) => {
     const userId = await resolveMasterUser(user, manager);
-
-    const settingRows: { value: string }[] = await manager.query(
-      `SELECT value FROM settings WHERE key = 'opening_balance_date'`,
-    );
-    if (!settingRows[0]?.value) {
-      throw new Error('settings.opening_balance_date belum diisi.');
-    }
-    const [y, mo, d] = settingRows[0].value.split('-').map(Number);
-    const openingDate = new Date(Date.UTC(y, mo - 1, d));
-    await periodLock.assertOpeningBalanceDate(openingDate, manager);
-
-    const products: {
-      id: string;
-      code: string;
-      display_name: string;
-      base_unit: string;
-    }[] = await manager.query(
-      `SELECT id, code, display_name, base_unit FROM products WHERE code = $1`,
-      [productCode],
-    );
-    const product = products[0];
-    if (!product) throw new Error(`Produk "${productCode}" tidak ditemukan.`);
-
-    const conversions: { unit_name: string; qty_in_base_unit: string }[] =
-      await manager.query(
-        `SELECT unit_name, qty_in_base_unit FROM product_unit_conversions WHERE product_id = $1`,
-        [product.id],
-      );
-    const units = [
-      { name: product.base_unit, factor: 1 },
-      ...conversions.map((c) => ({
-        name: c.unit_name,
-        factor: Number(c.qty_in_base_unit),
-      })),
-    ].sort((a, b) => b.factor - a.factor);
-    // Default satuan terbesar — sama dengan import Excel saldo awal.
-    const chosenUnit = unit
-      ? units.find(
-          (u) => u.name.trim().toLowerCase() === unit.trim().toLowerCase(),
-        )
-      : units[0];
-    if (!chosenUnit) {
-      throw new Error(
-        `Satuan "${unit}" tidak dikenal (pilihan: ${units.map((u) => u.name).join(', ')}).`,
-      );
-    }
-
-    // Lot saldo awal AKTIF barang ini (belum pernah dibalik).
-    const oldMovements: (MovementRow & { lot_id: string | null })[] =
-      await manager.query(
-        `SELECT sm.id, sm.product_id, p.display_name AS product_name,
-                sm.warehouse_id, sm.qty_base_unit, sm.unit_cost,
-                lot.id AS lot_id, lot.qty_in, lot.qty_remaining,
-                false AS already_reversed
-           FROM stock_movements sm
-           JOIN products p ON p.id = sm.product_id
-           LEFT JOIN stock_cost_lots lot ON lot.movement_id = sm.id
-          WHERE sm.source_type = 'OPENING_BALANCE'
-            AND sm.product_id = $1
-            AND sm.qty_base_unit > 0
-            AND NOT EXISTS (SELECT 1 FROM stock_movements r
-                             WHERE r.source_id = sm.id
-                               AND r.source_type IN ('VOID_REVERSAL', 'OPENING_CORRECTION'))
-          ORDER BY sm.created_at
-          FOR UPDATE OF sm`,
-        [product.id],
-      );
-    if (oldMovements.length === 0) {
-      throw new Error(
-        `Produk ${productCode} tidak punya lot saldo awal aktif.`,
-      );
-    }
-    if (oldMovements.length > 1) {
-      throw new Error(
-        `Produk ${productCode} punya ${oldMovements.length} lot saldo awal aktif — mode koreksi hanya mendukung satu. Hubungi developer.`,
-      );
-    }
-    const old = oldMovements[0];
-    if (
-      old.qty_in === null ||
-      Number(old.qty_in) !== Number(old.qty_remaining)
-    ) {
-      throw new Error(
-        `Lot saldo awal ${productCode} sudah terpakai (sisa ${old.qty_remaining ?? '-'} dari ${old.qty_in ?? '-'}). Tidak bisa dikoreksi — hubungi developer.`,
-      );
-    }
-
-    // Nilai jurnal lot lama = qty × harga yang DIKETIK dulu (lineValue), bukan
-    // qty_base × unit_cost (membawa sisa pembulatan 4 desimal). Harga ketik
-    // direkonstruksi dari unit_cost × isi satuan, dibulatkan ke rupiah.
-    const oldQtyBase = Number(old.qty_base_unit);
-    const oldQtyInUnit = oldQtyBase / chosenUnit.factor;
-    let oldValueCents: number;
-    if (oldValue !== undefined) {
-      oldValueCents = Math.round(Number(oldValue) * 100);
-      if (!Number.isFinite(oldValueCents) || oldValueCents <= 0) {
-        throw new Error(`--nilai-lama "${oldValue}" tidak valid.`);
-      }
-    } else {
-      if (Math.abs(oldQtyInUnit - Math.round(oldQtyInUnit)) > 1e-6) {
-        throw new Error(
-          `Qty lot lama (${oldQtyBase} ${product.base_unit}) bukan kelipatan ${chosenUnit.name} — isi --nilai-lama <rupiah> sesuai nilai baris Excel lama.`,
-        );
-      }
-      const oldPrice = Math.round(Number(old.unit_cost) * chosenUnit.factor);
-      oldValueCents = Math.round(Math.round(oldQtyInUnit) * oldPrice * 100);
-    }
-    const derivedOldCents = Math.round(
-      oldQtyBase * Number(old.unit_cost) * 100,
-    );
-    const toleranceCents = Math.round((oldQtyBase * 0.0001 + 0.01) * 100) + 1;
-    if (Math.abs(oldValueCents - derivedOldCents) > toleranceCents) {
-      throw new Error(
-        `Nilai lot lama Rp ${rp(oldValueCents / 100)} tidak cocok dengan qty × harga pokok lot (Rp ${rp(derivedOldCents / 100)}). Periksa --nilai-lama.`,
-      );
-    }
+    const opening = await resolveOpeningDate(periodLock, manager);
+    const product = await loadProductWithUnit(productCode, unit, manager);
+    const old = await loadOldLot(product, oldValue, manager);
 
     const newLots = lots.map((spec) => {
       const m = /^\s*([\d.]+)\s*@\s*([\d.]+)\s*$/.exec(spec);
@@ -570,54 +714,56 @@ async function correctProduct(
       if (!(qty > 0) || !(price >= 0)) {
         throw new Error(`--lot "${spec}": qty harus > 0 dan harga ≥ 0.`);
       }
-      return {
-        qty,
-        price,
-        qtyBaseUnit: round4(qty * chosenUnit.factor),
-        unitCost: round4(price / chosenUnit.factor),
-        valueCents: Math.round(qty * price * 100),
-      };
+      return buildNewLot(qty, price, product.unit);
     });
     const newQtyBase = round4(newLots.reduce((s, l) => s + l.qtyBaseUnit, 0));
-    if (Math.abs(newQtyBase - oldQtyBase) > 1e-4) {
+    if (Math.abs(newQtyBase - old.qtyBase) > 1e-4) {
       throw new Error(
-        `Total qty lot baru (${newQtyBase} ${product.base_unit}) tidak sama dengan qty lot lama (${oldQtyBase} ${product.base_unit}). Mode koreksi hanya memecah/mengganti harga, bukan mengubah qty.`,
+        `Total qty lot baru (${newQtyBase} ${product.base_unit}) tidak sama dengan qty lot lama (${old.qtyBase} ${product.base_unit}). Mode koreksi hanya memecah/mengganti harga, bukan mengubah qty.`,
       );
     }
     const newValueCents = newLots.reduce((s, l) => s + l.valueCents, 0);
-    const diffCents = newValueCents - oldValueCents;
+    const diffCents = newValueCents - old.valueCents;
 
-    const inventoryAccountId = await accountResolver.resolveSingleActive(
-      'is_inventory_account = true',
-      'Persediaan',
-      manager,
-    );
-    const equityAccountId = await accountResolver.resolveSingleActive(
-      'is_opening_balance_equity_account = true',
-      'Modal (penyeimbang saldo awal)',
-      manager,
-    );
+    const accounts = await loadAccounts(accountResolver, manager);
+    const journalLines: PostJournalLineDto[] = [
+      {
+        accountId: accounts.inventoryAccountId,
+        debit: newValueCents / 100,
+        credit: 0,
+        description: `Saldo awal persediaan ${product.code} (koreksi)`,
+      },
+      {
+        accountId: accounts.inventoryAccountId,
+        debit: 0,
+        credit: old.valueCents / 100,
+        description: `Pembalik saldo awal persediaan ${product.code}`,
+      },
+      ...equityPlugLine(accounts.equityAccountId, diffCents, 'koreksi'),
+    ];
 
+    const u = product.unit.name;
     console.log(
       `\nKOREKSI SALDO AWAL: ${product.display_name} (${product.code})`,
     );
-    console.log(`  tanggal  : ${settingRows[0].value} (tanggal saldo awal)`);
+    console.log(`  tanggal  : ${opening.label} (tanggal saldo awal)`);
     console.log(
-      `  satuan   : ${chosenUnit.name} (isi ${chosenUnit.factor} ${product.base_unit})\n`,
+      `  satuan   : ${u} (isi ${product.unit.factor} ${product.base_unit})\n`,
     );
     console.log(
-      `  Lot LAMA dibalik : ${oldQtyInUnit} ${chosenUnit.name} @ ${rp(Number(old.unit_cost) * chosenUnit.factor)}  = Rp ${rp(oldValueCents / 100)}`,
+      `  Lot LAMA dibalik : ${old.qtyInUnit} ${u} @ ${rp(old.price)}  = Rp ${rp(old.valueCents / 100)}`,
     );
     console.log('  Lot BARU (urutan FIFO, atas dijual dulu):');
     newLots.forEach((l, i) =>
       console.log(
-        `    ${i + 1}. ${l.qty} ${chosenUnit.name} @ ${rp(l.price)}  = Rp ${rp(l.valueCents / 100)}`,
+        `    ${i + 1}. ${l.qty} ${u} @ ${rp(l.price)}  = Rp ${rp(l.valueCents / 100)}`,
       ),
     );
     console.log(`  Total lot baru   : Rp ${rp(newValueCents / 100)}`);
     console.log(
       `  Selisih ke Modal : Rp ${rp(Math.abs(diffCents) / 100)} ${diffCents < 0 ? '(Modal DEBIT / berkurang)' : diffCents > 0 ? '(Modal KREDIT / bertambah)' : '(nol)'}`,
     );
+    printJournalPreview(journalLines, accounts.names);
 
     if (!execute) {
       console.log(
@@ -626,55 +772,23 @@ async function correctProduct(
       throw new DryRunRollback();
     }
 
-    await stockRecorder.reverseIn(old.id, userId, manager, {
-      movementDate: openingDate,
+    await stockRecorder.reverseIn(old.row.id, userId, manager, {
+      movementDate: opening.date,
       reversalSourceType: 'OPENING_CORRECTION',
     });
+    const newMovementIds = await recordNewLots(
+      stockRecorder,
+      product,
+      old.row.warehouse_id,
+      newLots,
+      opening.date,
+      userId,
+      manager,
+    );
 
-    const newMovementIds: string[] = [];
-    for (const l of newLots) {
-      const movement = await stockRecorder.recordIn(
-        {
-          productId: product.id,
-          warehouseId: old.warehouse_id,
-          qtyBaseUnit: l.qtyBaseUnit,
-          unitCost: l.unitCost,
-          lotDate: openingDate,
-          movementDate: openingDate,
-          movementType: StockMovementType.OPENING,
-          sourceType: 'OPENING_BALANCE',
-          createdBy: userId,
-        },
-        manager,
-      );
-      newMovementIds.push(movement.id);
-    }
-
-    const journalLines: PostJournalLineDto[] = [
-      {
-        accountId: inventoryAccountId,
-        debit: newValueCents / 100,
-        credit: 0,
-        description: `Saldo awal persediaan ${product.code} (koreksi)`,
-      },
-      {
-        accountId: inventoryAccountId,
-        debit: 0,
-        credit: oldValueCents / 100,
-        description: `Pembalik saldo awal persediaan ${product.code}`,
-      },
-    ];
-    if (diffCents !== 0) {
-      journalLines.push({
-        accountId: equityAccountId,
-        debit: diffCents < 0 ? Math.abs(diffCents) / 100 : 0,
-        credit: diffCents > 0 ? diffCents / 100 : 0,
-        description: 'Saldo awal — penyeimbang Modal (koreksi)',
-      });
-    }
     const entry = await journalPoster.post(
       {
-        entryDate: openingDate,
+        entryDate: opening.date,
         description: `${CORRECTION_DESCRIPTION_PREFIX} ${product.code}: ${reason}`,
         sourceType: 'OPENING_BALANCE',
         sourceId: null,
@@ -689,23 +803,19 @@ async function correctProduct(
        VALUES ($1, 'CORRECT_OPENING_BALANCE', 'opening_balance', $2, $3, $4)`,
       [
         userId,
-        old.id,
+        old.row.id,
         JSON.stringify({
           productCode: product.code,
-          movementId: old.id,
-          qtyBaseUnit: oldQtyBase,
-          unitCost: old.unit_cost,
-          value: oldValueCents / 100,
+          movementId: old.row.id,
+          qtyBaseUnit: old.qtyBase,
+          unitCost: old.row.unit_cost,
+          value: old.valueCents / 100,
         }),
         JSON.stringify({
           journalEntryId: entry.id,
           journalEntryNumber: entry.entryNumber,
           movementIds: newMovementIds,
-          lots: newLots.map((l) => ({
-            qty: l.qty,
-            unit: chosenUnit.name,
-            price: l.price,
-          })),
+          lots: newLots.map((l) => ({ qty: l.qty, unit: u, price: l.price })),
           reason,
         }),
       ],
@@ -713,6 +823,195 @@ async function correctProduct(
 
     console.log(
       `\nSELESAI. Jurnal koreksi ${entry.entryNumber}, lot lama dibalik, ${newLots.length} lot baru dibuat.`,
+    );
+  });
+}
+
+/**
+ * tukar: qty & harga saldo awal dua barang tertukar saat input (mis. baris
+ * Excel salah kode). Lot lama A dan B dibalik, lalu A menerima qty + harga B
+ * dan B menerima milik A — dalam satuan terbesar masing-masing (angka yang
+ * diketik di Excel), tanggal saldo awal yang sama.
+ *
+ * Jurnal: Persediaan (K) nilai lama A + B / Persediaan (D) nilai baru A + B,
+ * selisih bersih (seharusnya nol karena nilainya hanya bertukar tempat) ke
+ * Modal. Gudang tiap barang tetap gudang lot lamanya.
+ */
+async function swapProducts(
+  dataSource: DataSource,
+  journalPoster: JournalPosterService,
+  stockRecorder: StockRecorderService,
+  periodLock: PeriodLockValidatorService,
+  accountResolver: AccountResolverService,
+  args: ReturnType<typeof parseArgs>,
+): Promise<void> {
+  const usage =
+    'Pemakaian: tukar <kode_produk_A> <kode_produk_B> --user <username_master> --reason "<alasan, min. 10 karakter>" [--execute]';
+  const { target: codeA, target2: codeB, user, execute } = args;
+  if (!codeA || !codeB || !user) throw new Error(usage);
+  const reason = assertReason(args.reason, usage);
+  if (codeA === codeB) {
+    throw new Error('Kode produk A dan B tidak boleh sama.');
+  }
+
+  await dataSource.transaction(async (manager) => {
+    const userId = await resolveMasterUser(user, manager);
+    const opening = await resolveOpeningDate(periodLock, manager);
+
+    // Kunci lot berurutan kode — dua eksekusi bersamaan tidak saling deadlock.
+    const [firstCode, secondCode] = [codeA, codeB].sort();
+    const loaded = new Map<string, { product: ProductWithUnit; old: OldLot }>();
+    for (const code of [firstCode, secondCode]) {
+      const product = await loadProductWithUnit(code, undefined, manager);
+      loaded.set(code, {
+        product,
+        old: await loadOldLot(product, undefined, manager),
+      });
+    }
+    const a = loaded.get(codeA)!;
+    const b = loaded.get(codeB)!;
+
+    const newA = buildNewLot(b.old.qtyInUnit, b.old.price, a.product.unit);
+    const newB = buildNewLot(a.old.qtyInUnit, a.old.price, b.product.unit);
+    const oldTotalCents = a.old.valueCents + b.old.valueCents;
+    const newTotalCents = newA.valueCents + newB.valueCents;
+    const diffCents = newTotalCents - oldTotalCents;
+
+    const accounts = await loadAccounts(accountResolver, manager);
+    const journalLines: PostJournalLineDto[] = [
+      {
+        accountId: accounts.inventoryAccountId,
+        debit: 0,
+        credit: a.old.valueCents / 100,
+        description: `Pembalik saldo awal persediaan ${a.product.code}`,
+      },
+      {
+        accountId: accounts.inventoryAccountId,
+        debit: 0,
+        credit: b.old.valueCents / 100,
+        description: `Pembalik saldo awal persediaan ${b.product.code}`,
+      },
+      {
+        accountId: accounts.inventoryAccountId,
+        debit: newA.valueCents / 100,
+        credit: 0,
+        description: `Saldo awal persediaan ${a.product.code} (tukar)`,
+      },
+      {
+        accountId: accounts.inventoryAccountId,
+        debit: newB.valueCents / 100,
+        credit: 0,
+        description: `Saldo awal persediaan ${b.product.code} (tukar)`,
+      },
+      ...equityPlugLine(accounts.equityAccountId, diffCents, 'tukar'),
+    ];
+
+    const describe = (
+      p: ProductWithUnit,
+      qty: number,
+      price: number,
+      valueCents: number,
+    ) =>
+      `${String(qty).padStart(8)} ${p.unit.name.padEnd(6)} @ ${rp(price).padStart(14)} = Rp ${rp(valueCents / 100).padStart(18)}`;
+    console.log('\nTUKAR SALDO AWAL');
+    console.log(`  tanggal : ${opening.label} (tanggal saldo awal)\n`);
+    for (const [label, x, after] of [
+      ['A', a, newA],
+      ['B', b, newB],
+    ] as const) {
+      console.log(
+        `  ${label}. ${x.product.display_name} (${x.product.code}) — isi ${x.product.unit.factor} ${x.product.base_unit}/${x.product.unit.name}`,
+      );
+      console.log(
+        `     SEBELUM : ${describe(x.product, x.old.qtyInUnit, x.old.price, x.old.valueCents)}`,
+      );
+      console.log(
+        `     SESUDAH : ${describe(x.product, after.qty, after.price, after.valueCents)}`,
+      );
+    }
+    console.log(
+      `\n  Total persediaan: sebelum Rp ${rp(oldTotalCents / 100)}, sesudah Rp ${rp(newTotalCents / 100)}` +
+        (diffCents === 0
+          ? ' (selisih nol, tanpa baris Modal)'
+          : ` — selisih Rp ${rp(Math.abs(diffCents) / 100)} ke Modal (${diffCents < 0 ? 'DEBIT' : 'KREDIT'})`),
+    );
+    printJournalPreview(journalLines, accounts.names);
+
+    if (!execute) {
+      console.log(
+        '\nDRY-RUN — tidak ada yang diubah. Tambahkan --execute untuk menjalankan.',
+      );
+      throw new DryRunRollback();
+    }
+
+    for (const x of [a, b]) {
+      await stockRecorder.reverseIn(x.old.row.id, userId, manager, {
+        movementDate: opening.date,
+        reversalSourceType: 'OPENING_CORRECTION',
+      });
+    }
+    const [newAIds, newBIds] = [
+      await recordNewLots(
+        stockRecorder,
+        a.product,
+        a.old.row.warehouse_id,
+        [newA],
+        opening.date,
+        userId,
+        manager,
+      ),
+      await recordNewLots(
+        stockRecorder,
+        b.product,
+        b.old.row.warehouse_id,
+        [newB],
+        opening.date,
+        userId,
+        manager,
+      ),
+    ];
+
+    const entry = await journalPoster.post(
+      {
+        entryDate: opening.date,
+        description: `${SWAP_DESCRIPTION_PREFIX} ${a.product.code} ↔ ${b.product.code}: ${reason}`,
+        sourceType: 'OPENING_BALANCE',
+        sourceId: null,
+        createdBy: userId,
+        lines: journalLines,
+      },
+      manager,
+    );
+
+    const snapshot = (p: ProductWithUnit, l: NewLot | OldLot) => ({
+      productCode: p.code,
+      qty: 'qtyInUnit' in l ? l.qtyInUnit : l.qty,
+      unit: p.unit.name,
+      price: l.price,
+      value: l.valueCents / 100,
+    });
+    await manager.query(
+      `INSERT INTO audit_logs (user_id, action, entity, entity_id, before_data, after_data)
+       VALUES ($1, 'SWAP_OPENING_BALANCE', 'opening_balance', $2, $3, $4)`,
+      [
+        userId,
+        a.old.row.id,
+        JSON.stringify({
+          movementIds: [a.old.row.id, b.old.row.id],
+          lots: [snapshot(a.product, a.old), snapshot(b.product, b.old)],
+        }),
+        JSON.stringify({
+          journalEntryId: entry.id,
+          journalEntryNumber: entry.entryNumber,
+          movementIds: [...newAIds, ...newBIds],
+          lots: [snapshot(a.product, newA), snapshot(b.product, newB)],
+          reason,
+        }),
+      ],
+    );
+
+    console.log(
+      `\nSELESAI. Jurnal tukar ${entry.entryNumber}, 2 lot lama dibalik, 2 lot baru dibuat.`,
     );
   });
 }
@@ -728,10 +1027,11 @@ async function main(): Promise<void> {
   if (
     args.command !== 'list' &&
     args.command !== 'void' &&
-    args.command !== 'koreksi'
+    args.command !== 'koreksi' &&
+    args.command !== 'tukar'
   ) {
     console.log(
-      'Pemakaian:\n  list\n  void <entry_number|SEMUA> --user <username_master> --reason "<alasan>" [--execute]\n  koreksi <kode_produk> --lot <qty>@<harga> [--lot ...] [--satuan <nama>] [--nilai-lama <rupiah>] --user <username_master> --reason "<alasan>" [--execute]',
+      'Pemakaian:\n  list\n  void <entry_number|SEMUA> --user <username_master> --reason "<alasan>" [--execute]\n  koreksi <kode_produk> --lot <qty>@<harga> [--lot ...] [--satuan <nama>] [--nilai-lama <rupiah>] --user <username_master> --reason "<alasan>" [--execute]\n  tukar <kode_produk_A> <kode_produk_B> --user <username_master> --reason "<alasan>" [--execute]',
     );
     process.exitCode = 1;
     return;
@@ -746,6 +1046,15 @@ async function main(): Promise<void> {
       await list(dataSource);
     } else if (args.command === 'koreksi') {
       await correctProduct(
+        dataSource,
+        app.get(JournalPosterService),
+        app.get(StockRecorderService),
+        app.get(PeriodLockValidatorService),
+        app.get(AccountResolverService),
+        args,
+      );
+    } else if (args.command === 'tukar') {
+      await swapProducts(
         dataSource,
         app.get(JournalPosterService),
         app.get(StockRecorderService),
