@@ -322,6 +322,15 @@ async function openEdit(id: string) {
     salesChannel.value = detail.salesChannel
     if (detail.salesChannel === 'PENGIRIMAN') {
       await loadSalesOrderOptions(detail.customerId, detail.salesChannel)
+      // Hotfix 09 Des 2026: SO milik faktur ini sudah CONVERTED, jadi tidak
+      // ikut daftar status=OPEN -- tanpa ini dropdown SO tampil kosong saat
+      // revisi. Backend menerima SO ini lewat ownSalesOrderId.
+      const ownSoId = detail.salesOrderId
+      if (ownSoId && !salesOrderOptions.value.some(o => o.value === ownSoId)) {
+        const so = await api.get<SalesOrderDetailResponse>(`/sales-orders/${ownSoId}`)
+        salesOrderOptions.value = [{ label: so.orderNumber, value: so.id }, ...salesOrderOptions.value]
+        salesOrderCustomerMap.value = new Map([...salesOrderCustomerMap.value, [so.id, so.customerId]])
+      }
     }
     salesOrderId.value = detail.salesOrderId ?? undefined
     salesmanId.value = detail.salesmanId

@@ -28,7 +28,10 @@ import { Product } from '../products/entities/product.entity';
 import { ProductsService } from '../products/products.service';
 import { Salesman } from '../salesmen/entities/salesman.entity';
 import { SalesOrderLine } from '../sales-orders/entities/sales-order-line.entity';
-import { SalesOrder } from '../sales-orders/entities/sales-order.entity';
+import {
+  SalesOrder,
+  SalesOrderStatus,
+} from '../sales-orders/entities/sales-order.entity';
 import { SalesOrdersService } from '../sales-orders/sales-orders.service';
 import { StockCostConsumption } from '../stock/entities/stock-cost-consumption.entity';
 import { StockCostLot } from '../stock/entities/stock-cost-lot.entity';
@@ -164,7 +167,10 @@ describe('SalesInvoicesService', () => {
       journalPosterService,
       stockRecorderService,
     );
-    const voidHook = new SalesInvoiceVoidHook(voidEngineService);
+    const voidHook = new SalesInvoiceVoidHook(
+      voidEngineService,
+      salesOrdersService,
+    );
     voidHook.onModuleInit();
     const documentReviseService = new DocumentReviseService(
       journalPosterService,
@@ -1358,6 +1364,55 @@ describe('SalesInvoicesService', () => {
       ).rejects.toThrow(/mengikuti Sales Order/i);
     });
 
+    it('VOID faktur PENGIRIMAN -> SO kembali OPEN dan bisa dijadikan faktur baru (hotfix 09 Des 2026)', async () => {
+      const customerId = await createTestCustomer(false);
+      const soSalesmanId = await createTestSalesman();
+      const productId = await createTestProduct('Produk VOID Buka SO');
+      const so = await salesOrdersService.create(
+        {
+          customerId,
+          salesmanId: soSalesmanId,
+          orderDate: daysAgoIso(0),
+          lines: [{ productId, unitId: pcsUnitId, qtyInput: 1 }],
+        },
+        masterUser,
+      );
+      createdSalesOrderIds.push(so.salesOrder.id);
+      const invoiceDto = {
+        customerId,
+        salesChannel: SalesChannel.PENGIRIMAN,
+        salesOrderId: so.salesOrder.id,
+        invoiceDate: daysAgoIso(0),
+        termDays: 0,
+        lines: [
+          { productId, unitId: pcsUnitId, qtyInput: 1, unitPrice: 10000 },
+        ],
+      };
+      const first = await service.create(invoiceDto, masterUser, undefined);
+      createdInvoiceIds.push(first.salesInvoice.id);
+      expect((await salesOrdersService.findOne(so.salesOrder.id)).status).toBe(
+        SalesOrderStatus.CONVERTED,
+      );
+
+      await service.voidInvoice(
+        first.salesInvoice.id,
+        { reasonCode: 'SALAH_INPUT', reasonNote: 'Salah harga' },
+        masterUser,
+        undefined,
+        undefined,
+      );
+      const reopened = await salesOrdersService.findOne(so.salesOrder.id);
+      expect(reopened.status).toBe(SalesOrderStatus.OPEN);
+      expect(reopened.convertedAt).toBeNull();
+
+      const second = await service.create(invoiceDto, masterUser, undefined);
+      createdInvoiceIds.push(second.salesInvoice.id);
+      expect(second.salesInvoice.salesOrderId).toBe(so.salesOrder.id);
+      expect((await salesOrdersService.findOne(so.salesOrder.id)).status).toBe(
+        SalesOrderStatus.CONVERTED,
+      );
+    });
+
     it('VOID oleh MASTER faktur belum dicetak -> sukses langsung, tanpa approval apa pun', async () => {
       const { invoice, productId } = await createSimpleInvoice();
       const before = await countMasterRequests();
@@ -2137,6 +2192,85 @@ describe('SalesInvoicesService', () => {
         sellBelowCostAuthorizationRequestId,
       );
       expect(Number(revised.totalAmount)).toBe(80000);
+    });
+
+    it('faktur PENGIRIMAN dari SO: revisi dengan SO yang sama -> sukses (SO milik faktur ini sendiri tidak ditolak "sudah dikonversi"); ganti ke SO lain -> SO lama kembali OPEN (hotfix 09 Des 2026)', async () => {
+      const customerId = await createTestCustomer(false);
+      const soSalesmanId = await createTestSalesman();
+      const productId = await createTestProduct('Produk Revisi SO');
+      const createSo = async () => {
+        const so = await salesOrdersService.create(
+          {
+            customerId,
+            salesmanId: soSalesmanId,
+            orderDate: daysAgoIso(0),
+            lines: [{ productId, unitId: pcsUnitId, qtyInput: 2 }],
+          },
+          masterUser,
+        );
+        createdSalesOrderIds.push(so.salesOrder.id);
+        return so.salesOrder.id;
+      };
+      const soA = await createSo();
+      const soB = await createSo();
+      const base = {
+        customerId,
+        salesChannel: SalesChannel.PENGIRIMAN,
+        invoiceDate: daysAgoIso(1),
+        termDays: 7,
+      };
+      const created = await service.create(
+        {
+          ...base,
+          salesOrderId: soA,
+          lines: [
+            { productId, unitId: pcsUnitId, qtyInput: 2, unitPrice: 50000 },
+          ],
+        },
+        masterUser,
+        undefined,
+      );
+      createdInvoiceIds.push(created.salesInvoice.id);
+
+      const revised = await service.reviseInvoice(
+        created.salesInvoice.id,
+        {
+          ...base,
+          salesOrderId: soA,
+          lines: [
+            { productId, unitId: pcsUnitId, qtyInput: 2, unitPrice: 60000 },
+          ],
+        },
+        masterUser,
+        undefined,
+        undefined,
+      );
+      expect(revised.revisionNumber).toBe(1);
+      expect(Number(revised.totalAmount)).toBe(120000);
+      expect(revised.salesmanId).toBe(soSalesmanId);
+      expect((await salesOrdersService.findOne(soA)).status).toBe(
+        SalesOrderStatus.CONVERTED,
+      );
+
+      await service.reviseInvoice(
+        created.salesInvoice.id,
+        {
+          ...base,
+          salesOrderId: soB,
+          lines: [
+            { productId, unitId: pcsUnitId, qtyInput: 2, unitPrice: 60000 },
+          ],
+        },
+        masterUser,
+        undefined,
+        undefined,
+      );
+      expect((await salesOrdersService.findOne(soA)).status).toBe(
+        SalesOrderStatus.OPEN,
+      );
+      expect((await salesOrdersService.findOne(soB)).status).toBe(
+        SalesOrderStatus.CONVERTED,
+      );
     });
 
     it('faktur VOIDED -> revise ditolak', async () => {

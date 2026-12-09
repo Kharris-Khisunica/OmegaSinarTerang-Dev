@@ -268,6 +268,11 @@ export class SalesOrdersService {
     salesOrderId: string | null,
     customerId: string,
     manager: EntityManager,
+    // Revisi faktur (hotfix 09 Des 2026): SO yang SUDAH dikonversi oleh
+    // faktur yang sedang direvisi itu sendiri wajib lolos pemeriksaan status
+    // — kalau tidak, faktur PENGIRIMAN tidak pernah bisa direvisi sama
+    // sekali karena SO-nya selalu CONVERTED. Kecocokan pelanggan tetap dicek.
+    ownSalesOrderId: string | null = null,
   ): Promise<void> {
     if (channel === SalesChannel.TOKO) {
       // No-op murni — TIDAK memvalidasi salesOrderId sekalipun dikirim
@@ -289,9 +294,15 @@ export class SalesOrdersService {
         `Sales Order ${salesOrderId} tidak ditemukan.`,
       );
     }
-    if (salesOrder.status !== SalesOrderStatus.OPEN) {
+    const isOwnConvertedOrder =
+      ownSalesOrderId !== null &&
+      salesOrder.id === ownSalesOrderId &&
+      salesOrder.status === SalesOrderStatus.CONVERTED;
+    if (salesOrder.status !== SalesOrderStatus.OPEN && !isOwnConvertedOrder) {
       throw new BadRequestException(
-        'Sales Order ini sudah dikonversi ke faktur sebelumnya, tidak bisa dipakai lagi.',
+        salesOrder.status === SalesOrderStatus.CANCELLED
+          ? 'Sales Order ini sudah dibatalkan, tidak bisa dipakai.'
+          : 'Sales Order ini sudah dikonversi ke faktur sebelumnya, tidak bisa dipakai lagi.',
       );
     }
     if (salesOrder.customerId !== customerId) {
@@ -325,6 +336,26 @@ export class SalesOrdersService {
         'Sales Order tidak bisa dikonversi — sudah dikonversi sebelumnya atau tidak ditemukan.',
       );
     }
+  }
+
+  /**
+   * Kebalikan markConverted() (hotfix 09 Des 2026): dipanggil saat faktur
+   * yang mengonversi SO ini di-VOID, atau saat revisi faktur melepas SO ini
+   * (ganti SO / pindah ke TOKO). SO kembali OPEN supaya bisa dijadikan faktur
+   * lagi atau dibatalkan. UPDATE ber-WHERE status='CONVERTED' — no-op kalau
+   * SO sudah tidak CONVERTED (tidak melempar: VOID tidak boleh gagal karena
+   * status SO).
+   */
+  async reopen(id: string, manager: EntityManager): Promise<void> {
+    await manager
+      .createQueryBuilder()
+      .update(SalesOrder)
+      .set({ status: SalesOrderStatus.OPEN, convertedAt: null })
+      .where('id = :id AND status = :status', {
+        id,
+        status: SalesOrderStatus.CONVERTED,
+      })
+      .execute();
   }
 
   // --- Helper --------------------------------------------------------------

@@ -853,6 +853,7 @@ export class SalesInvoicesService {
       dto.salesOrderId ?? null,
       dto.customerId,
       this.dataSource.manager,
+      existing.salesOrderId,
     );
 
     const salesman = await this.resolveSalesman(
@@ -1051,15 +1052,23 @@ export class SalesInvoicesService {
           }
 
           // Hanya konversi SO kalau ini SO yang BELUM dikonversi oleh faktur
-          // ini sendiri — markConverted() menolak SO yang sudah CONVERTED
-          // (§2.9 sales-orders.service.ts). SO LAMA (kalau operator mengganti
-          // salesOrderId saat revisi) SENGAJA tidak dikembalikan ke OPEN di
-          // sini — di luar cakupan paket R6, catat sebagai keterbatasan.
-          if (dto.salesOrderId && dto.salesOrderId !== existing.salesOrderId) {
-            await this.salesOrdersService.markConverted(
-              dto.salesOrderId,
-              manager,
-            );
+          // ini sendiri — markConverted() menolak SO yang sudah CONVERTED.
+          // SO LAMA yang dilepas revisi (ganti SO / pindah ke TOKO) dibuka
+          // kembali ke OPEN (hotfix 09 Des 2026) supaya bisa dipakai lagi.
+          const newSalesOrderId = dto.salesOrderId ?? null;
+          if (newSalesOrderId !== existing.salesOrderId) {
+            if (existing.salesOrderId) {
+              await this.salesOrdersService.reopen(
+                existing.salesOrderId,
+                manager,
+              );
+            }
+            if (newSalesOrderId) {
+              await this.salesOrdersService.markConverted(
+                newSalesOrderId,
+                manager,
+              );
+            }
           }
 
           // --- Jurnal metode BRUTO (CLAUDE.md §4) — rumus PERSIS create() ---

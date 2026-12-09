@@ -2,6 +2,7 @@ import { Injectable, OnModuleInit } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 import { VoidHook } from '../../core/void/void-hook.interface';
 import { VoidEngineService } from '../../core/void/void.service';
+import { SalesOrdersService } from '../sales-orders/sales-orders.service';
 import {
   SalesInvoice,
   SalesInvoicePostingStatus,
@@ -21,7 +22,10 @@ import {
  */
 @Injectable()
 export class SalesInvoiceVoidHook implements VoidHook, OnModuleInit {
-  constructor(private readonly voidEngineService: VoidEngineService) {}
+  constructor(
+    private readonly voidEngineService: VoidEngineService,
+    private readonly salesOrdersService: SalesOrdersService,
+  ) {}
 
   onModuleInit(): void {
     this.voidEngineService.registerHook('SALES_INVOICE', this);
@@ -43,5 +47,16 @@ export class SalesInvoiceVoidHook implements VoidHook, OnModuleInit {
       voidReasonCode: reasonCode,
       voidReasonNote: reasonNote,
     });
+
+    // Hotfix 09 Des 2026: SO yang dikonversi faktur ini kembali OPEN, supaya
+    // bisa dijadikan faktur baru (jalan keluar VOID + faktur baru) atau
+    // dibatalkan. Tanpa ini SO tertahan CONVERTED selamanya.
+    const invoice = await manager.findOne(SalesInvoice, {
+      where: { id: sourceId },
+      select: { id: true, salesOrderId: true },
+    });
+    if (invoice?.salesOrderId) {
+      await this.salesOrdersService.reopen(invoice.salesOrderId, manager);
+    }
   }
 }
