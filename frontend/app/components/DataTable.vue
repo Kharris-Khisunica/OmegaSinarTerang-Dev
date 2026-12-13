@@ -16,6 +16,8 @@ const props = withDefaults(defineProps<{
   defaultSort?: { key: string, dir: 'asc' | 'desc' }
   /** Kalau diisi, seluruh baris jadi klikable (mis. buka drawer/halaman detail). */
   onRowClick?: (row: T) => void
+  /** Double click baris = aksi Ubah/Detail (feedback testing 10 Des 2026 #2). Klik tunggal tetap memilih. */
+  onRowDblclick?: (row: T) => void
   /** Data lokal (mode tanpa endpoint) — search/sort jalan client-side, tanpa paginasi/URL sync. */
   rows?: T[]
   /** Kepadatan §5.2 — tinggi baris ~32px, padding sel px-2 py-1. */
@@ -205,6 +207,7 @@ function clearSelection() {
 function rowClasses(row: T): string {
   const classes = ['border-b border-default last:border-0']
   if (props.onRowClick || props.selectable) classes.push('cursor-pointer')
+  if (props.onRowDblclick) classes.push('select-none')
   if (props.selectable && row === selectedRow.value) {
     classes.push('bg-primary/10')
   } else {
@@ -309,15 +312,13 @@ defineExpose({ reload: load, selectedRow, clearSelection })
           v-for="filter in filters.filter(f => f.type === 'date-range')"
           :key="filter.key"
         >
-          <UInput
-            type="date"
-            :model-value="filterValues[`${filter.key}From`]"
+          <DateInput
+            :model-value="String(filterValues[`${filter.key}From`] ?? '')"
             class="w-40"
             @update:model-value="(v: string | number | boolean) => onFilterChange(`${filter.key}From`, v)"
           />
-          <UInput
-            type="date"
-            :model-value="filterValues[`${filter.key}To`]"
+          <DateInput
+            :model-value="String(filterValues[`${filter.key}To`] ?? '')"
             class="w-40"
             @update:model-value="(v: string | number | boolean) => onFilterChange(`${filter.key}To`, v)"
           />
@@ -327,9 +328,8 @@ defineExpose({ reload: load, selectedRow, clearSelection })
           :key="filter.key"
           class="flex items-center gap-1"
         >
-          <UInput
-            type="date"
-            :model-value="filterValues[filter.key]"
+          <DateInput
+            :model-value="String(filterValues[filter.key] ?? '')"
             class="w-40"
             @update:model-value="(v: string | number | boolean) => onFilterChange(filter.key, v)"
           />
@@ -433,6 +433,7 @@ defineExpose({ reload: load, selectedRow, clearSelection })
             :key="(row.id as string | number | undefined) ?? i"
             :class="rowClasses(row as T)"
             @click="onRowInteract(row as T)"
+            @dblclick="onRowDblclick?.(row as T)"
           >
             <td
               v-if="selectable"

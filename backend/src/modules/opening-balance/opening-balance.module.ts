@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { DocumentCounterModule } from '../../core/document-counter/document-counter.module';
 import { AccountResolverModule } from '../../core/account-resolver/account-resolver.module';
 import { JournalPosterModule } from '../../core/journal-poster/journal-poster.module';
 import { PeriodLockModule } from '../../core/period-lock/period-lock.module';
@@ -15,6 +16,7 @@ import { OpeningBalanceService } from './opening-balance.service';
     ReceivablesModule,
     PeriodLockModule,
     AccountResolverModule,
+    DocumentCounterModule,
   ],
   controllers: [OpeningBalanceController],
   providers: [OpeningBalanceService, OpeningBalanceImportService],

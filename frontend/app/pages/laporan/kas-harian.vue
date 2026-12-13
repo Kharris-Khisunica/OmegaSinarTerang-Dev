@@ -110,9 +110,8 @@ const fileNamePrefix = computed(() => `rekap-kas-harian-${date.value}`)
 
     <div class="flex flex-wrap items-end gap-3">
       <UFormField label="Tanggal">
-        <UInput
+        <DateInput
           v-model="date"
-          type="date"
           class="w-40"
         />
       </UFormField>

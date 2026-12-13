@@ -32,6 +32,12 @@ export class SalesReturnsController {
     return this.salesReturnsService.findAll(query);
   }
 
+  // Didaftarkan SEBELUM ':id' — kalau tidak, 'config' tertelan sebagai :id.
+  @Get('config')
+  getConfig() {
+    return this.salesReturnsService.getConfig();
+  }
+
   @Get(':id')
   findOne(@Param('id') id: string) {
     return this.salesReturnsService.findOne(id);

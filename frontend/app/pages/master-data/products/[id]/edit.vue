@@ -2,7 +2,7 @@
 definePageMeta({ title: 'Ubah Produk' })
 
 const route = useRoute()
-const columns = useProductColumns()
+const { columns, staticQuery } = useProductListConfig()
 const schema = useProductSchema()
 </script>
 
@@ -15,6 +15,7 @@ const schema = useProductSchema()
       endpoint="/products"
       list-to="/master-data/products"
       :columns="columns"
+      :static-query="staticQuery"
       :schema="schema"
       :transform-in="productTransformIn"
       :transform-out="productTransformOut"

@@ -2,10 +2,12 @@ import { Controller, Get, Query, UseInterceptors } from '@nestjs/common';
 import { Role } from '../../common/enums/role.enum';
 import { ExportInterceptor } from '../../core/export/export.interceptor';
 import { Roles } from '../auth/decorators/roles.decorator';
+import { BalanceSheetQueryDto } from './dto/balance-sheet-query.dto';
 import { CashDailyReportQueryDto } from './dto/cash-daily-report-query.dto';
 import { DocumentContinuityQueryDto } from './dto/document-continuity-query.dto';
 import { OperationalExpenseReportQueryDto } from './dto/operational-expense-report-query.dto';
 import { SalesReportQueryDto } from './dto/sales-report-query.dto';
+import { BalanceSheetService } from './balance-sheet.service';
 import { CashDailyReportService } from './cash-daily-report.service';
 import { DashboardService } from './dashboard.service';
 import { DocumentContinuityService } from './document-continuity.service';
@@ -39,6 +41,7 @@ export class ReportsController {
     private readonly cashDailyReportService: CashDailyReportService,
     private readonly operationalExpenseReportService: OperationalExpenseReportService,
     private readonly dashboardService: DashboardService,
+    private readonly balanceSheetService: BalanceSheetService,
   ) {}
 
   // need_fixing.md #9 — ringkasan beranda. MASTER+OPERATOR (Supervisor tidak
@@ -157,5 +160,16 @@ export class ReportsController {
     @Query() query: OperationalExpenseReportQueryDto,
   ) {
     return this.operationalExpenseReportService.getMonthlyReport(query.month);
+  }
+
+  // Neraca (feedback testing 10 Des 2026 #10) — PENGECUALIAN kedua dari
+  // "laporan terbuka semua role": MASTER+SUPERVISOR, pola sama Jurnal
+  // (need_fixing.md #17) — neraca membuka seluruh saldo akun, dan OPERATOR
+  // memang tidak punya akses COA/Jurnal (CLAUDE.md §5).
+  @Roles(Role.MASTER, Role.SUPERVISOR)
+  @Get('balance-sheet')
+  @UseInterceptors(ExportInterceptor)
+  getBalanceSheet(@Query() query: BalanceSheetQueryDto) {
+    return this.balanceSheetService.getBalanceSheet(query.asOf.slice(0, 10));
   }
 }

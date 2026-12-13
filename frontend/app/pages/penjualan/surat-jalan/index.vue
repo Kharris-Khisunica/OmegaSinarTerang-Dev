@@ -152,6 +152,7 @@ onMounted(loadAllOptions)
       :columns="columns"
       :filters="filters"
       :on-row-click="onRowClick"
+      :on-row-dblclick="goToDetailSelected"
       selectable
       dense
       zebra

@@ -20,6 +20,7 @@ export const PRINT_LOCK_TABLES = [
   'sales_returns',
   'delivery_orders',
   'payment_batches',
+  'compensations',
 ] as const;
 
 export type PrintLockTable = (typeof PRINT_LOCK_TABLES)[number];

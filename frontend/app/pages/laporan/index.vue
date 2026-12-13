@@ -18,6 +18,9 @@ definePageMeta({ title: 'Laporan' })
 
 const { activeRole } = useAuthUser()
 const canViewStockOpname = computed(() => activeRole.value !== 'OPERATOR')
+// Neraca (feedback testing 10 Des 2026 #10) -- MASTER+SUPERVISOR, pola sama
+// Jurnal (need_fixing.md #17): membuka seluruh saldo akun.
+const canViewBalanceSheet = computed(() => activeRole.value !== 'OPERATOR')
 </script>
 
 <template>
@@ -85,6 +88,13 @@ const canViewStockOpname = computed(() => activeRole.value !== 'OPERATOR')
         description="Rekap biaya operasional per akun untuk satu bulan -- Kasbon/Piutang Karyawan tidak ikut, itu bukan biaya."
         icon="i-lucide-bar-chart-3"
         to="/laporan/biaya-operasional"
+      />
+      <UPageCard
+        v-if="canViewBalanceSheet"
+        title="Neraca"
+        description="Posisi aset, kewajiban, dan ekuitas per tanggal -- disusun langsung dari jurnal; laba-rugi yang belum ditutup tampil sebagai satu baris di Ekuitas."
+        icon="i-lucide-landmark"
+        to="/laporan/neraca"
       />
     </div>
   </div>

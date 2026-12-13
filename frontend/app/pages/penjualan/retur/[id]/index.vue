@@ -19,10 +19,17 @@ interface ReturnLine {
 interface ReturnDetail {
   id: string
   returnNumber: string
-  salesInvoiceId: string
+  salesInvoiceId: string | null
+  salesInvoiceNumber: string | null
+  // 12 Des 2026: retur tanpa faktur + faktur yang dipotong.
+  sourceKind: 'INVOICE' | 'PRE_OPENING'
+  appliedInvoiceId: string | null
+  appliedInvoiceNumber: string | null
   customerId: string
   returnDate: string
   settlementType: SettlementType
+  // Feedback testing 10 Des 2026 #4.
+  destination: 'BAD_STOCK' | 'STORE'
   dppAmount: string
   outputVatAmount: string
   totalAmount: string
@@ -229,6 +236,7 @@ async function submitVoid() {
           <DocumentActions
             :posting-status="salesReturn.postingStatus"
             :print-status="salesReturn.printStatus"
+            :no-edit="salesReturn.sourceKind === 'PRE_OPENING'"
             @print="handlePrint"
             @edit="goToRevise()"
             @void="openVoidModal()"
@@ -248,11 +256,23 @@ async function submitVoid() {
           {{ SETTLEMENT_LABEL[salesReturn.settlementType] }}
           ·
           <NuxtLink
+            v-if="salesReturn.salesInvoiceId"
             :to="`/penjualan/faktur/${salesReturn.salesInvoiceId}`"
             class="underline"
           >
-            Lihat faktur asal
+            Faktur asal {{ salesReturn.salesInvoiceNumber }}
           </NuxtLink>
+          <span v-else>Tanpa faktur (barang sebelum saldo awal)</span>
+          <template v-if="salesReturn.appliedInvoiceNumber && salesReturn.appliedInvoiceId !== salesReturn.salesInvoiceId">
+            ·
+            Dipotongkan ke
+            <NuxtLink
+              :to="`/penjualan/faktur/${salesReturn.appliedInvoiceId}`"
+              class="underline"
+            >
+              {{ salesReturn.appliedInvoiceNumber }}
+            </NuxtLink>
+          </template>
         </div>
         <div
           v-if="salesReturn.notes"
@@ -263,6 +283,15 @@ async function submitVoid() {
       </div>
 
       <UAlert
+        v-if="salesReturn.destination === 'STORE'"
+        color="warning"
+        variant="subtle"
+        icon="i-lucide-truck"
+        title="Barang sudah kembali ke Stok Toko"
+        description="Retur barang yang ditolak saat pengiriman — barang bisa dijual lagi."
+      />
+      <UAlert
+        v-else
         color="info"
         variant="subtle"
         icon="i-lucide-warehouse"

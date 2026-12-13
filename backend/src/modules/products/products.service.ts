@@ -12,6 +12,7 @@ import {
   resolveSortColumn,
   resolveSortDir,
 } from '../../common/pagination';
+import { REVERSAL_SOURCE_TYPES } from '../../core/stock-recorder/reversal-source-types';
 import { Brand } from '../brands/entities/brand.entity';
 import { CreateProductDto } from './dto/create-product.dto';
 import { ProductQueryDto } from './dto/product-query.dto';
@@ -39,7 +40,10 @@ export class ProductsService {
     private readonly dataSource: DataSource,
   ) {}
 
-  async findAll(query: ProductQueryDto): Promise<PaginatedResult<Product>> {
+  async findAll(
+    query: ProductQueryDto,
+    includeCost = false,
+  ): Promise<PaginatedResult<Product & { latestUnitCost?: number }>> {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
     const sortColumn = resolveSortColumn(
@@ -67,7 +71,33 @@ export class ProductsService {
       .take(limit);
 
     const [data, total] = await qb.getManyAndCount();
-    return buildPaginatedResult(data, total, page, limit);
+    if (!includeCost || data.length === 0) {
+      return buildPaginatedResult(data, total, page, limit);
+    }
+    // Harga pokok per SATUAN DASAR = lot terbaru ber-unit_cost > 0 yang
+    // movement pembentuknya tidak dibalik — definisi PERSIS sama
+    // StockRecorderService.getLatestCostBasis() (§2.8/§2.17), dalam satu
+    // query untuk seluruh halaman (DISTINCT ON), bukan N query.
+    const costRows: { product_id: string; unit_cost: string }[] =
+      await this.productsRepository.manager.query(
+        `SELECT DISTINCT ON (l.product_id) l.product_id, l.unit_cost
+           FROM stock_cost_lots l
+          WHERE l.product_id = ANY($1::uuid[]) AND l.unit_cost > 0
+            AND NOT EXISTS (
+              SELECT 1 FROM stock_movements r
+               WHERE r.source_id = l.movement_id
+                 AND r.source_type = ANY($2)
+            )
+          ORDER BY l.product_id, l.lot_date DESC, l.seq DESC`,
+        [data.map((p) => p.id), REVERSAL_SOURCE_TYPES],
+      );
+    const costByProduct = new Map(
+      costRows.map((r) => [r.product_id, Number(r.unit_cost)]),
+    );
+    const withCost = data.map((p) =>
+      Object.assign(p, { latestUnitCost: costByProduct.get(p.id) ?? 0 }),
+    );
+    return buildPaginatedResult(withCost, total, page, limit);
   }
 
   async findOne(id: string): Promise<Product> {

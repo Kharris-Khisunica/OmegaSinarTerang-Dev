@@ -29,6 +29,8 @@ const props = defineProps<{
   entityLabelSingular: string
   /** Aksi baris tambahan khusus entity (mis. "Reset Password" di layar Pengguna). */
   extraRowActions?: RowAction<T>[]
+  /** Query tambahan ke endpoint daftar (mis. includeCost di Master Produk). */
+  staticQuery?: Record<string, string | number | boolean>
 }>()
 
 const api = useApi()
@@ -135,12 +137,14 @@ const rowActions = computed<RowAction<T>[]>(() => [
   <DataTable
     ref="table"
     :endpoint="endpoint"
+    :static-query="staticQuery"
     :columns="columns"
     :filters="filters"
     :row-actions="rowActions"
     :search-placeholder="searchPlaceholder"
     :default-sort="defaultSort"
     :on-row-click="onRowClick"
+    :on-row-dblclick="openUbahSelected"
     selectable
     dense
     zebra

@@ -154,16 +154,14 @@ const fileNamePrefix = computed(() => `laporan-penjualan-${groupBy.value.toLower
         </UFieldGroup>
       </UFormField>
       <UFormField label="Dari">
-        <UInput
+        <DateInput
           v-model="dateFrom"
-          type="date"
           class="w-40"
         />
       </UFormField>
       <UFormField label="Sampai">
-        <UInput
+        <DateInput
           v-model="dateTo"
-          type="date"
           class="w-40"
         />
       </UFormField>

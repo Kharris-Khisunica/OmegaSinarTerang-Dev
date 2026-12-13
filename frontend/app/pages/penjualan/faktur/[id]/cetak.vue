@@ -31,6 +31,8 @@ interface InvoiceDetail {
   subtotal: string
   invoiceDiscountAmount: string
   totalAmount: string
+  // 12 Des 2026 — retur/kompensasi yang memotong sisa tagihan faktur ini.
+  deductions?: { kind: 'RETUR' | 'KOMPENSASI', documentNumber: string, amount: number }[]
   postingStatus: 'POSTED' | 'VOIDED'
   printStatus: 'NOT_PRINTED' | 'PRINTED' | 'PRINT_CANCELLED'
   revisionNumber: number
@@ -328,6 +330,19 @@ async function triggerPrint() {
                 GRAND TOTAL :
                 <span class="font-bold underline decoration-double ml-2">{{ rupiah(Number(invoice.totalAmount), { bare: true }) }}</span>
               </div>
+              <template v-if="invoice.deductions?.length">
+                <div
+                  v-for="d in invoice.deductions"
+                  :key="d.documentNumber"
+                >
+                  {{ d.kind === 'RETUR' ? 'POTONGAN RETUR' : 'KOMPENSASI' }} {{ d.documentNumber }} :
+                  <span class="ml-2">-{{ rupiah(d.amount, { bare: true }) }}</span>
+                </div>
+                <div class="font-bold">
+                  SISA TAGIHAN :
+                  <span class="ml-2">{{ rupiah(Number(invoice.totalAmount) - invoice.deductions.reduce((s, d) => s + d.amount, 0), { bare: true }) }}</span>
+                </div>
+              </template>
               <div class="mt-1">
                 SALES : {{ salesmanCode }}
               </div>

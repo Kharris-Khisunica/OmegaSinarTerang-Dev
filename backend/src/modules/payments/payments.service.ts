@@ -174,10 +174,10 @@ export class PaymentsService {
       invoiceType,
       invoiceIds,
     );
-    const alreadyReducedCentsByInvoice =
-      invoiceType === PaymentInvoiceType.SALES
-        ? await this.getAlreadyReducedBySalesReturnsCents(invoiceIds)
-        : new Map<string, number>();
+    const alreadyReducedCentsByInvoice = await this.getAlreadyReducedCents(
+      invoiceType,
+      invoiceIds,
+    );
 
     return openInvoices
       .map((inv) => {
@@ -383,13 +383,21 @@ export class PaymentsService {
   }
 
   /**
-   * Retur penjualan settlement_type=REDUCE_INVOICE mengurangi sisa faktur asal
-   * secara nyata (bukan lewat kas) — CLAUDE.md §2.18/§4 "settlement_type". TIDAK
-   * ada padanan di sisi PURCHASE: purchase_returns tidak menunjuk purchase_invoice
-   * tertentu (CLAUDE.md §3 "Bad stock" — retur pembelian di-scope ke supplier,
-   * bukan faktur), jadi tidak ada pengurangan setara di sana.
+   * Pengurang sisa faktur SELAIN pembayaran kas — satu helper, dipakai semua
+   * jalur "sisa faktur" (daftar terbuka, laporan hutang, confirm terkunci,
+   * detail batch, Kompensasi):
+   *  - SALES: retur penjualan settlement_type=REDUCE_INVOICE (CLAUDE.md
+   *    §2.18/§4) dihitung ke `applied_invoice_id` — faktur yang DIPOTONG,
+   *    boleh beda dari faktur asal sejak 12 Des 2026 (faktur tgl 5 dipotong
+   *    retur faktur tgl 4); NULL (retur lama) = faktur asal.
+   *  - SALES & PURCHASE: baris Kompensasi Hutang-Piutang POSTED (dokumen KP,
+   *    12 Des 2026 — barter: hutang ke Bapak A dikompensasikan dengan
+   *    piutang Bapak A).
+   * Retur pembelian TIDAK mengurangi faktur pembelian tertentu (CLAUDE.md §3
+   * "Bad stock" — di-scope ke supplier, bukan faktur).
    */
-  private async getAlreadyReducedBySalesReturnsCents(
+  async getAlreadyReducedCents(
+    invoiceType: PaymentInvoiceType,
     invoiceIds: string[],
     runner: QueryRunner = this.dataSource,
   ): Promise<Map<string, number>> {
@@ -397,30 +405,51 @@ export class PaymentsService {
     if (invoiceIds.length === 0) {
       return result;
     }
-    const rows: { sales_invoice_id: string; total: string | null }[] =
-      await runner.query(
-        `SELECT sales_invoice_id, SUM(total_amount) AS total
-         FROM sales_returns
-         WHERE settlement_type = 'REDUCE_INVOICE'
-           AND posting_status = 'POSTED'
-           AND sales_invoice_id = ANY($1::uuid[])
-         GROUP BY sales_invoice_id`,
-        [invoiceIds],
+    const add = (rows: { invoice_id: string; total: string | null }[]) => {
+      for (const row of rows) {
+        result.set(
+          row.invoice_id,
+          (result.get(row.invoice_id) ?? 0) + toCents(Number(row.total ?? 0)),
+        );
+      }
+    };
+    if (invoiceType === PaymentInvoiceType.SALES) {
+      add(
+        await runner.query(
+          `SELECT COALESCE(applied_invoice_id, sales_invoice_id) AS invoice_id,
+                  SUM(total_amount) AS total
+           FROM sales_returns
+           WHERE settlement_type = 'REDUCE_INVOICE'
+             AND posting_status = 'POSTED'
+             AND COALESCE(applied_invoice_id, sales_invoice_id) = ANY($1::uuid[])
+           GROUP BY 1`,
+          [invoiceIds],
+        ),
       );
-    for (const row of rows) {
-      result.set(row.sales_invoice_id, toCents(Number(row.total ?? 0)));
     }
+    add(
+      await runner.query(
+        `SELECT cl.invoice_id, SUM(cl.amount) AS total
+         FROM compensation_lines cl
+         JOIN compensations c ON c.id = cl.compensation_id
+         WHERE cl.invoice_type = $1
+           AND c.posting_status = 'POSTED'
+           AND cl.invoice_id = ANY($2::uuid[])
+         GROUP BY cl.invoice_id`,
+        [invoiceType, invoiceIds],
+      ),
+    );
     return result;
   }
 
   /**
    * SELECT ... FOR UPDATE satu faktur (Hari 27 confirm()) + hitung sisa
    * faktur-nya lewat helper yang SAMA dengan preview (getAlreadyPaidCents/
-   * getAlreadyReducedBySalesReturnsCents), tapi terkunci di dalam transaction
+   * getAlreadyReducedCents), tapi terkunci di dalam transaction
    * pemanggil — dua confirm() atas faktur yang sama nyaris bersamaan tidak
    * bisa lagi sama-sama membaca "sisa" yang sama sebelum salah satu menulis.
    */
-  private async lockInvoiceAndGetOutstandingCents(
+  async lockInvoiceAndGetOutstandingCents(
     invoiceType: PaymentInvoiceType,
     invoiceId: string,
     manager: EntityManager,
@@ -446,14 +475,9 @@ export class PaymentsService {
         invoiceId,
       ) ?? 0;
     const alreadyReducedCents =
-      invoiceType === PaymentInvoiceType.SALES
-        ? ((
-            await this.getAlreadyReducedBySalesReturnsCents(
-              [invoiceId],
-              manager,
-            )
-          ).get(invoiceId) ?? 0)
-        : 0;
+      (
+        await this.getAlreadyReducedCents(invoiceType, [invoiceId], manager)
+      ).get(invoiceId) ?? 0;
     return {
       totalAmountCents,
       outstandingCents:
@@ -1262,10 +1286,9 @@ export class PaymentsService {
     const paidCents = invoiceType
       ? await this.getAlreadyPaidCents(invoiceType, invoiceIds)
       : new Map<string, number>();
-    const reducedCents =
-      invoiceType === PaymentInvoiceType.SALES
-        ? await this.getAlreadyReducedBySalesReturnsCents(invoiceIds)
-        : new Map<string, number>();
+    const reducedCents = invoiceType
+      ? await this.getAlreadyReducedCents(invoiceType, invoiceIds)
+      : new Map<string, number>();
     const batchIsPosted =
       batch.postingStatus === PaymentBatchPostingStatus.POSTED;
 

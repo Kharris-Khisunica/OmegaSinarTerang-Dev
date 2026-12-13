@@ -62,6 +62,7 @@ function onConfirmed(batchId: string) {
       :static-query="{ invoiceType: 'SALES' }"
       :columns="columns"
       :on-row-click="onRowClick"
+      :on-row-dblclick="goToDetailSelected"
       selectable
       dense
       zebra

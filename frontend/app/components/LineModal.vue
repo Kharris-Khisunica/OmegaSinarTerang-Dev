@@ -76,9 +76,37 @@ function onEnterNext(e: KeyboardEvent) {
     fields[index + 1]!.focus()
     return
   }
-  if (instance?.vnode.props?.onEnterLast) emit('enter-last')
-  else emit('save')
+  if (instance?.vnode.props?.onEnterLast) {
+    emit('enter-last')
+    // Feedback testing 10 Des 2026 #13: setelah Enter menyimpan baris dan
+    // membuka baris baru, kursor kembali ke field PALING ATAS (Produk) —
+    // modal tidak di-mount ulang (open false->true di tick yang sama), jadi
+    // fokus dipindah manual.
+    focusFirstFieldSoon()
+  } else {
+    emit('save')
+  }
 }
+
+function focusFirstField() {
+  const form = formEl.value
+  if (!form || !props.open) return
+  const first = Array.from(form.querySelectorAll<HTMLElement>(FIELD_SELECTOR))
+    .find(el => el.offsetParent !== null)
+  first?.focus()
+}
+function focusFirstFieldSoon() {
+  // Dua tahap: nextTick untuk draft baris yang baru di-reset, lalu jeda
+  // pendek untuk animasi buka UModal (elemen belum terlihat sebelum itu).
+  nextTick(() => {
+    focusFirstField()
+    setTimeout(focusFirstField, 80)
+  })
+}
+
+watch(() => props.open, (v, old) => {
+  if (v && !old) focusFirstFieldSoon()
+})
 
 const modalTitle = computed(() => (props.mode === 'entri' ? `Entri ${props.title}` : `Ubah ${props.title}`))
 

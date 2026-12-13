@@ -14,7 +14,8 @@ export type DocumentType =
   | 'OPERATIONAL_EXPENSE'
   | 'CASH_TRANSFER'
   | 'KASBON_REPAYMENT'
-  | 'STOCK_OPNAME';
+  | 'STOCK_OPNAME'
+  | 'COMPENSATION';
 
 // Kode persis dari sistem lama klien (CLAUDE.md §2.3) — JL/B1/GD sudah
 // tercetak di nota yang beredar. Jangan diganti jadi singkatan lama
@@ -45,6 +46,10 @@ export const DOCUMENT_PREFIXES: Record<DocumentType, string> = {
   // fisik + koreksi stok. Tidak ikut kunci cetak §2.16 & tidak masuk Laporan
   // Kontinuitas (status DRAFT/POSTED/VOIDED-nya sendiri sudah jejaknya).
   STOCK_OPNAME: 'OP',
+  // KP = Kompensasi Hutang-Piutang (12 Des 2026, feedback testing 10 Des #5)
+  // — barter: hutang ke pihak X disaling-hapuskan dengan piutang pihak X.
+  // Mengikat uang, jadi IKUT kunci cetak §2.16 & Laporan Kontinuitas.
+  COMPENSATION: 'KP',
 };
 
 @Injectable()

@@ -498,6 +498,7 @@ onMounted(async () => {
       :columns="columns"
       :filters="filters"
       :on-row-click="onRowClick"
+      :on-row-dblclick="goToDetailSelected"
       selectable
       dense
       zebra
@@ -622,9 +623,8 @@ onMounted(async () => {
             />
           </UFormField>
           <UFormField label="Tanggal Retur">
-            <UInput
+            <DateInput
               v-model="returnDate"
-              type="date"
               class="w-full"
             />
           </UFormField>

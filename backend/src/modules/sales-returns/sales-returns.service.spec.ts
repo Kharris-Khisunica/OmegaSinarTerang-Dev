@@ -44,9 +44,15 @@ import { Warehouse } from '../warehouses/entities/warehouse.entity';
 import { SalesReturnLine } from './entities/sales-return-line.entity';
 import {
   SalesReturn,
+  SalesReturnDestination,
   SalesReturnPostingStatus,
   SalesReturnSettlementType,
+  SalesReturnSourceKind,
 } from './entities/sales-return.entity';
+import { assertInvoiceNotOffset } from '../compensations/invoice-offset-guard';
+import { PaymentInvoiceType } from '../payments/entities/payment.entity';
+import { PaymentsService } from '../payments/payments.service';
+import { StockMovementType } from '../stock/entities/stock-movement.entity';
 import { SalesReturnsService } from './sales-returns.service';
 
 interface SeedLineInput {
@@ -87,6 +93,7 @@ describe('SalesReturnsService', () => {
   const createdReturnIds: string[] = [];
 
   let authorizationRequestsServiceRef: AuthorizationRequestsService;
+  let paymentsServiceRef: PaymentsService;
   let supervisorUserId = '';
   const masterUser: AuthenticatedUser = {
     sub: '',
@@ -181,6 +188,17 @@ describe('SalesReturnsService', () => {
       voidEngineService,
       stepUpService,
       documentReviseService,
+      (paymentsServiceRef = new PaymentsService(
+        dataSource,
+        accountResolverService,
+        documentCounterService,
+        journalPosterService,
+        arAccountResolverService,
+        stepUpService,
+        voidEngineService,
+        printLockService,
+        documentReviseService,
+      )),
     );
 
     const suffix = Date.now();
@@ -531,6 +549,310 @@ describe('SalesReturnsService', () => {
     expect(lotRows).toHaveLength(1);
     expect(Number(lotRows[0].unit_cost)).toBe(12345.6789);
     expect(Number(result.lines[0].unitCostFifo)).toBe(12345.6789);
+  });
+
+  it('destination STORE (barang ditolak saat pengiriman, feedback 10 Des #4) -> lot masuk gudang STORE, bukan BAD_STOCK', async () => {
+    const customerId = await createTestCustomer();
+    const salesmanId = await createTestSalesman();
+    const productId = await createTestProduct('Produk Ditolak Kirim');
+    const { invoice, lines } = await seedInvoice({
+      customerId,
+      salesmanId,
+      lines: [
+        {
+          productId,
+          unitId,
+          qtyInput: 100,
+          qtyBaseUnit: 100,
+          unitPrice: 20000,
+          unitCostFifo: 15000,
+        },
+      ],
+    });
+
+    const result = await service.create(
+      {
+        salesInvoiceId: invoice.id,
+        returnDate: daysAgoIso(0),
+        settlementType: SalesReturnSettlementType.REDUCE_INVOICE,
+        destination: SalesReturnDestination.STORE,
+        lines: [{ salesInvoiceLineId: lines[0].id, qtyInput: 30 }],
+      },
+      masterUser,
+    );
+    createdReturnIds.push(result.salesReturn.id);
+    expect(result.salesReturn.destination).toBe(SalesReturnDestination.STORE);
+
+    const lotRows: {
+      warehouse_type: string;
+      unit_cost: string;
+      qty_remaining: string;
+    }[] = await dataSource.query(
+      `SELECT w.warehouse_type, l.unit_cost, l.qty_remaining
+         FROM stock_cost_lots l JOIN warehouses w ON w.id = l.warehouse_id
+        WHERE l.source_type = 'SALES_RETURN' AND l.source_id = $1`,
+      [result.salesReturn.id],
+    );
+    expect(lotRows).toHaveLength(1);
+    expect(lotRows[0].warehouse_type).toBe('STORE');
+    expect(Number(lotRows[0].unit_cost)).toBe(15000);
+    expect(Number(lotRows[0].qty_remaining)).toBe(30);
+  });
+
+  // --- 12 Des 2026: "Dipotongkan ke faktur" + retur tanpa faktur ----------
+
+  it('appliedInvoiceId: retur barang faktur tgl 4 memotong sisa faktur tgl 5 (pelanggan sama), faktur asal tidak berkurang', async () => {
+    const customerId = await createTestCustomer();
+    const salesmanId = await createTestSalesman();
+    const productId = await createTestProduct('Produk Potong Faktur Lain');
+    const seedLine = {
+      productId,
+      unitId,
+      qtyInput: 10,
+      qtyBaseUnit: 10,
+      unitPrice: 10000,
+      unitCostFifo: 7000,
+    };
+    const asal = await seedInvoice({
+      customerId,
+      salesmanId,
+      lines: [seedLine],
+    });
+    const target = await seedInvoice({
+      customerId,
+      salesmanId,
+      lines: [seedLine],
+    });
+
+    const result = await service.create(
+      {
+        salesInvoiceId: asal.invoice.id,
+        appliedInvoiceId: target.invoice.id,
+        returnDate: daysAgoIso(0),
+        settlementType: SalesReturnSettlementType.REDUCE_INVOICE,
+        lines: [{ salesInvoiceLineId: asal.lines[0].id, qtyInput: 3 }],
+      },
+      masterUser,
+    );
+    createdReturnIds.push(result.salesReturn.id);
+    expect(result.salesReturn.appliedInvoiceId).toBe(target.invoice.id);
+    // HPP tetap dari faktur asal.
+    expect(Number(result.lines[0].unitCostFifo)).toBe(7000);
+
+    const reduced = await paymentsServiceRef.getAlreadyReducedCents(
+      PaymentInvoiceType.SALES,
+      [asal.invoice.id, target.invoice.id],
+    );
+    expect(reduced.get(asal.invoice.id) ?? 0).toBe(0);
+    expect(reduced.get(target.invoice.id)).toBe(3000000);
+
+    // Faktur yang sudah dipotong retur faktur lain tidak boleh di-VOID.
+    await expect(
+      assertInvoiceNotOffset('SALES', target.invoice.id, dataSource.manager),
+    ).rejects.toThrow('sudah dipotong Retur Penjualan');
+    await expect(
+      assertInvoiceNotOffset('SALES', asal.invoice.id, dataSource.manager),
+    ).resolves.toBeUndefined();
+  });
+
+  it('appliedInvoiceId: faktur pelanggan lain -> ditolak; melebihi sisa faktur yang dipotong -> ditolak', async () => {
+    const customerId = await createTestCustomer();
+    const otherCustomerId = await createTestCustomer();
+    const salesmanId = await createTestSalesman();
+    const productId = await createTestProduct('Produk Potong Ditolak');
+    const asal = await seedInvoice({
+      customerId,
+      salesmanId,
+      lines: [
+        {
+          productId,
+          unitId,
+          qtyInput: 10,
+          qtyBaseUnit: 10,
+          unitPrice: 10000,
+          unitCostFifo: 7000,
+        },
+      ],
+    });
+    const lain = await seedInvoice({
+      customerId: otherCustomerId,
+      salesmanId,
+      lines: [
+        {
+          productId,
+          unitId,
+          qtyInput: 10,
+          qtyBaseUnit: 10,
+          unitPrice: 10000,
+          unitCostFifo: 7000,
+        },
+      ],
+    });
+    const kecil = await seedInvoice({
+      customerId,
+      salesmanId,
+      lines: [
+        {
+          productId,
+          unitId,
+          qtyInput: 1,
+          qtyBaseUnit: 1,
+          unitPrice: 10000,
+          unitCostFifo: 7000,
+        },
+      ],
+    });
+
+    await expect(
+      service.create(
+        {
+          salesInvoiceId: asal.invoice.id,
+          appliedInvoiceId: lain.invoice.id,
+          returnDate: daysAgoIso(0),
+          settlementType: SalesReturnSettlementType.REDUCE_INVOICE,
+          lines: [{ salesInvoiceLineId: asal.lines[0].id, qtyInput: 1 }],
+        },
+        masterUser,
+      ),
+    ).rejects.toThrow('milik pelanggan yang sama');
+
+    await expect(
+      service.create(
+        {
+          salesInvoiceId: asal.invoice.id,
+          appliedInvoiceId: kecil.invoice.id,
+          returnDate: daysAgoIso(0),
+          settlementType: SalesReturnSettlementType.REDUCE_INVOICE,
+          lines: [{ salesInvoiceLineId: asal.lines[0].id, qtyInput: 2 }],
+        },
+        masterUser,
+      ),
+    ).rejects.toThrow('melebihi sisa tagihan');
+  });
+
+  it('retur tanpa faktur (PRE_OPENING): lot BS ber-harga pokok terakhir, jurnal balance, wajib faktur yang dipotong; ditolak kalau setting dimatikan', async () => {
+    const customerId = await createTestCustomer();
+    const salesmanId = await createTestSalesman();
+    const productId = await createTestProduct('Produk Pra Saldo Awal');
+    const storeRows: { id: string }[] = await dataSource.query(
+      `SELECT id FROM warehouses WHERE warehouse_type = 'STORE' AND is_active = true LIMIT 1`,
+    );
+    await dataSource.transaction((m) =>
+      stockRecorderService.recordIn(
+        {
+          productId,
+          warehouseId: storeRows[0].id,
+          qtyBaseUnit: 5,
+          unitCost: 12000,
+          lotDate: new Date(),
+          movementDate: new Date(),
+          movementType: StockMovementType.OPENING,
+          sourceType: 'OPENING_BALANCE',
+          createdBy: masterUserId,
+        },
+        m,
+      ),
+    );
+    const target = await seedInvoice({
+      customerId,
+      salesmanId,
+      lines: [
+        {
+          productId,
+          unitId,
+          qtyInput: 10,
+          qtyBaseUnit: 10,
+          unitPrice: 15000,
+          unitCostFifo: 12000,
+        },
+      ],
+    });
+
+    const preLine = { productId, unitId, qtyInput: 2, unitPrice: 14000 };
+
+    // REDUCE_INVOICE tanpa faktur yang dipotong -> ditolak.
+    await expect(
+      service.create(
+        {
+          customerId,
+          returnDate: daysAgoIso(0),
+          settlementType: SalesReturnSettlementType.REDUCE_INVOICE,
+          lines: [preLine],
+        },
+        masterUser,
+      ),
+    ).rejects.toThrow('Pilih faktur yang dipotong');
+
+    const result = await service.create(
+      {
+        customerId,
+        appliedInvoiceId: target.invoice.id,
+        returnDate: daysAgoIso(0),
+        settlementType: SalesReturnSettlementType.REDUCE_INVOICE,
+        lines: [preLine],
+      },
+      masterUser,
+    );
+    createdReturnIds.push(result.salesReturn.id);
+    expect(result.salesReturn.sourceKind).toBe(
+      SalesReturnSourceKind.PRE_OPENING,
+    );
+    expect(result.salesReturn.salesInvoiceId).toBeNull();
+    expect(Number(result.salesReturn.totalAmount)).toBe(28000);
+    expect(Number(result.salesReturn.costBasisAmount)).toBe(24000);
+    expect(result.lines[0].salesInvoiceLineId).toBeNull();
+    expect(Number(result.lines[0].unitCostFifo)).toBe(12000);
+
+    const lotRows: { warehouse_type: string; unit_cost: string }[] =
+      await dataSource.query(
+        `SELECT w.warehouse_type, l.unit_cost
+           FROM stock_cost_lots l JOIN warehouses w ON w.id = l.warehouse_id
+          WHERE l.source_type = 'SALES_RETURN' AND l.source_id = $1`,
+        [result.salesReturn.id],
+      );
+    expect(lotRows).toHaveLength(1);
+    expect(lotRows[0].warehouse_type).toBe('BAD_STOCK');
+    expect(Number(lotRows[0].unit_cost)).toBe(12000);
+
+    const sums: { debit: string; credit: string; ar: string }[] =
+      await dataSource.query(
+        `SELECT SUM(l.debit_amount) AS debit, SUM(l.credit_amount) AS credit,
+                SUM(CASE WHEN l.customer_id = $2 THEN l.credit_amount ELSE 0 END) AS ar
+           FROM journal_entry_lines l
+           JOIN journal_entries e ON e.id = l.journal_entry_id
+          WHERE e.source_type = 'SALES_RETURN' AND e.source_id = $1`,
+        [result.salesReturn.id, customerId],
+      );
+    expect(Number(sums[0].debit)).toBe(Number(sums[0].credit));
+    expect(Number(sums[0].ar)).toBe(28000);
+
+    const reduced = await paymentsServiceRef.getAlreadyReducedCents(
+      PaymentInvoiceType.SALES,
+      [target.invoice.id],
+    );
+    expect(reduced.get(target.invoice.id)).toBe(2800000);
+
+    await dataSource.query(
+      `UPDATE settings SET value = 'false' WHERE key = 'allow_pre_opening_sales_return'`,
+    );
+    try {
+      await expect(
+        service.create(
+          {
+            customerId,
+            appliedInvoiceId: target.invoice.id,
+            returnDate: daysAgoIso(0),
+            settlementType: SalesReturnSettlementType.REDUCE_INVOICE,
+            lines: [preLine],
+          },
+          masterUser,
+        ),
+      ).rejects.toThrow('sudah dimatikan');
+    } finally {
+      await dataSource.query(
+        `UPDATE settings SET value = 'true' WHERE key = 'allow_pre_opening_sales_return'`,
+      );
+    }
   });
 
   it('qty retur melebihi sisa qty faktur untuk satu baris -> ditolak (sekaligus dan berturut-turut)', async () => {

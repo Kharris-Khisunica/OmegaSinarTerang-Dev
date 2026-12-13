@@ -18,6 +18,27 @@ const props = defineProps<{
 }>()
 
 type SettlementType = 'REDUCE_INVOICE' | 'CASH'
+// Feedback testing 10 Des 2026 #4: STORE = barang ditolak saat pengiriman
+// (diantar 100, diterima 70) kembali ke stok jual; BAD_STOCK = retur biasa.
+type Destination = 'BAD_STOCK' | 'STORE'
+const DESTINATION_LABEL: Record<string, string> = { BAD_STOCK: 'Bad Stock', STORE: 'Stok Toko' }
+// 12 Des 2026: PRE_OPENING = retur SEMENTARA tanpa faktur untuk barang yang
+// terjual sebelum saldo awal (MASTER mematikannya di Pengaturan begitu stok
+// lama habis — GET /sales-returns/config).
+type SourceKind = 'INVOICE' | 'PRE_OPENING'
+interface PreLine {
+  key: number
+  productId: string | undefined
+  unitId: string | undefined
+  qtyInput: number | undefined
+  unitPrice: number | undefined
+}
+interface OpenInvoiceRow {
+  invoiceId: string
+  invoiceNumber: string
+  invoiceDate: string
+  outstanding: number
+}
 const QTY_EPSILON = 1e-6
 
 interface ReturnRow extends Record<string, unknown> {
@@ -26,6 +47,7 @@ interface ReturnRow extends Record<string, unknown> {
   customerId: string
   returnDate: string
   settlementType: SettlementType
+  destination: Destination
   totalAmount: string
   postingStatus: 'POSTED' | 'VOIDED'
   printStatus: 'NOT_PRINTED' | 'PRINTED' | 'PRINT_CANCELLED'
@@ -62,6 +84,7 @@ interface CreateResult {
   salesReturn: {
     id: string
     returnNumber: string
+    destination: Destination
     dppAmount: string
     outputVatAmount: string
     totalAmount: string
@@ -144,6 +167,7 @@ const columns: Column<ReturnRow>[] = [
   { key: 'customerId', label: 'Pelanggan', format: v => customerLabel(v as string) },
   { key: 'returnDate', label: 'Tanggal', format: v => ddmmyyyy(v as string) },
   { key: 'settlementType', label: 'Penyelesaian', slot: 'settlementType' },
+  { key: 'destination', label: 'Tujuan', format: v => DESTINATION_LABEL[v as string] ?? (v as string) },
   { key: 'totalAmount', label: 'Nilai Retur', align: 'right', format: v => rupiah(Number(v), { bare: true }) },
   { key: 'postingStatus', label: 'Status', align: 'center', slot: 'postingStatus' },
   { key: 'printStatus', label: 'P', align: 'center', slot: 'printCheck' },
@@ -192,17 +216,38 @@ const loadingInvoice = ref(false)
 const invoiceError = ref('')
 const returnDate = ref(todayIso())
 const settlementType = ref<SettlementType | null>(null)
+const destination = ref<Destination>('BAD_STOCK')
 const cashAccountId = ref<string | undefined>(undefined)
 const notes = ref('')
 const candidates = ref<CandidateRow[]>([])
+
+// ---- Retur tanpa faktur + "Dipotongkan ke faktur" (12 Des 2026) ---------
+// State dideklarasikan SEBELUM draftData: entriSnapshot di bawah langsung
+// membaca draftData.value saat setup (TDZ kalau ref-nya dideklarasikan sesudahnya).
+const allowPreOpening = ref(false)
+const sourceKind = ref<SourceKind>('INVOICE')
+const preCustomerId = ref<string | undefined>(undefined)
+let preLineSeq = 0
+function newPreLine(): PreLine {
+  preLineSeq += 1
+  return { key: preLineSeq, productId: undefined, unitId: undefined, qtyInput: undefined, unitPrice: undefined }
+}
+const preLines = ref<PreLine[]>([newPreLine()])
+// '' = faktur asal (default). Nuxt UI USelect tidak menerima nilai null.
+const appliedInvoiceId = ref('')
 
 const draftKey = 'md-draft:sales-return:create'
 const draftData = computed(() => ({
   invoiceId: invoiceId.value,
   returnDate: returnDate.value,
   settlementType: settlementType.value,
+  destination: destination.value,
   cashAccountId: cashAccountId.value,
-  notes: notes.value
+  notes: notes.value,
+  sourceKind: sourceKind.value,
+  preCustomerId: preCustomerId.value,
+  preLines: preLines.value,
+  appliedInvoiceId: appliedInvoiceId.value
 }))
 let entriSnapshot = JSON.stringify(draftData.value)
 const entriDirty = computed(() => JSON.stringify(draftData.value) !== entriSnapshot)
@@ -213,9 +258,15 @@ function resetEntriForm() {
   invoiceError.value = ''
   returnDate.value = todayIso()
   settlementType.value = null
+  destination.value = 'BAD_STOCK'
   cashAccountId.value = undefined
   notes.value = ''
   candidates.value = []
+  sourceKind.value = 'INVOICE'
+  preCustomerId.value = undefined
+  preLines.value = [newPreLine()]
+  appliedInvoiceId.value = ''
+  pendingAppliedLabel.value = ''
   entriSnapshot = JSON.stringify(draftData.value)
 }
 
@@ -235,9 +286,13 @@ interface ReturnForRevise {
   salesInvoiceId: string
   returnDate: string
   settlementType: SettlementType
+  destination: Destination
   cashAccountId: string | null
   notes: string | null
   postingStatus: 'POSTED' | 'VOIDED'
+  sourceKind: SourceKind
+  appliedInvoiceId: string | null
+  appliedInvoiceNumber: string | null
   lines: { salesInvoiceLineId: string, qtyInput: string }[]
 }
 async function openRevise(returnId: string, reason: string) {
@@ -248,14 +303,21 @@ async function openRevise(returnId: string, reason: string) {
       bannerError.value = 'Retur ini sudah VOID, tidak bisa diubah.'
       return
     }
+    if (ret.sourceKind === 'PRE_OPENING') {
+      bannerError.value = 'Retur tanpa faktur tidak bisa diubah — VOID lalu buat retur baru.'
+      return
+    }
     formMode.value = 'ubah'
     revisingReturnId.value = ret.id
     revisingReturnNumber.value = ret.returnNumber
     reviseReason.value = reason
     returnDate.value = ret.returnDate.slice(0, 10)
     settlementType.value = ret.settlementType
+    destination.value = ret.destination ?? 'BAD_STOCK'
     cashAccountId.value = ret.cashAccountId ?? undefined
     notes.value = ret.notes ?? ''
+    appliedInvoiceId.value = ret.appliedInvoiceId && ret.appliedInvoiceId !== ret.salesInvoiceId ? ret.appliedInvoiceId : ''
+    pendingAppliedLabel.value = ret.appliedInvoiceNumber ?? ''
     pendingReviseLines = ret.lines.map(l => ({ salesInvoiceLineId: l.salesInvoiceLineId, qtyInput: Number(l.qtyInput) }))
     invoiceId.value = ret.salesInvoiceId
     entriSnapshot = JSON.stringify(draftData.value)
@@ -269,8 +331,14 @@ function restoreDraft(d: unknown) {
   invoiceId.value = draft.invoiceId
   returnDate.value = draft.returnDate
   settlementType.value = draft.settlementType
+  destination.value = draft.destination ?? 'BAD_STOCK'
   cashAccountId.value = draft.cashAccountId
   notes.value = draft.notes
+  sourceKind.value = draft.sourceKind ?? 'INVOICE'
+  preCustomerId.value = draft.preCustomerId
+  preLines.value = draft.preLines?.length ? draft.preLines : [newPreLine()]
+  preLineSeq = Math.max(preLineSeq, ...preLines.value.map(l => l.key))
+  appliedInvoiceId.value = draft.appliedInvoiceId ?? ''
 }
 function closeEntri() {
   entriOpen.value = false
@@ -289,7 +357,10 @@ function setSettlementType(type: SettlementType) {
 // N1: baris KOSONG sampai faktur asal dipilih -- fetch di-gate lewat
 // watch(invoiceId), TIDAK PERNAH dari daftar lengkap yang difilter
 // client-side (pola sama gerbang supplier di Retur Pembelian).
-watch(invoiceId, async (id) => {
+watch(invoiceId, async (id, oldId) => {
+  // Ganti faktur asal = pilihan "dipotongkan ke" dikembalikan ke faktur asal
+  // (kecuali pemuatan pertama mode Ubah/draft, oldId masih kosong).
+  if (oldId) appliedInvoiceId.value = ''
   invoiceDetail.value = null
   invoiceError.value = ''
   candidates.value = []
@@ -380,8 +451,88 @@ const candidateColumns: Column<CandidateRow>[] = [
   { key: 'qtyReturn', label: 'Qty Retur', slot: 'qtyCell' }
 ]
 
+// ---- Retur tanpa faktur + "Dipotongkan ke faktur" (12 Des 2026) ---------
+// (state-nya dideklarasikan di atas draftData — entriSnapshot membacanya saat setup)
+const openInvoices = ref<OpenInvoiceRow[]>([])
+const loadingOpenInvoices = ref(false)
+
+const customerOptions = computed<SelectOption[]>(() =>
+  [...customerMap.value.values()].filter(c => c.isActive).map(c => ({ label: `${c.code} - ${c.name}`, value: c.id })))
+const productOptions = computed<SelectOption[]>(() =>
+  [...productMap.value.values()].filter(p => p.isActive).map(p => ({ label: `${p.displayName} (${p.code})`, value: p.id })))
+function unitOptionsFor(productId: string | undefined): SelectOption[] {
+  const product = productId ? productMap.value.get(productId) : undefined
+  if (!product) return []
+  const names = [product.baseUnit, ...product.unitConversions.map(c => c.unitName)]
+    .map(n => n.trim().toLowerCase())
+  return [...unitMap.value.values()]
+    .filter(u => names.includes(u.name.trim().toLowerCase()))
+    .map(u => ({ label: u.name, value: u.id }))
+}
+function onPreProductChange(line: PreLine) {
+  const options = unitOptionsFor(line.productId)
+  if (!options.some(o => o.value === line.unitId)) line.unitId = options[0]?.value as string | undefined
+}
+function addPreLine() {
+  preLines.value.push(newPreLine())
+}
+function removePreLine(key: number) {
+  preLines.value = preLines.value.filter(l => l.key !== key)
+  if (preLines.value.length === 0) preLines.value.push(newPreLine())
+}
+const filledPreLines = computed(() => preLines.value.filter(l => l.productId || l.qtyInput || l.unitPrice))
+const preTotal = computed(() => filledPreLines.value.reduce((s, l) => s + (l.qtyInput ?? 0) * (l.unitPrice ?? 0), 0))
+
+function setSourceKind(kind: SourceKind) {
+  if (sourceKind.value === kind) return
+  sourceKind.value = kind
+  invoiceId.value = null
+  preCustomerId.value = undefined
+  preLines.value = [newPreLine()]
+  appliedInvoiceId.value = ''
+  // Retur tanpa faktur = barang BS lama, selalu masuk Bad Stock.
+  if (kind === 'PRE_OPENING') destination.value = 'BAD_STOCK'
+}
+
+const effectiveCustomerId = computed(() =>
+  sourceKind.value === 'INVOICE' ? invoiceDetail.value?.customerId : preCustomerId.value)
+
+const appliedInvoiceOptions = computed<SelectOption[]>(() => {
+  const asalId = sourceKind.value === 'INVOICE' ? invoiceDetail.value?.id : undefined
+  const options: SelectOption[] = []
+  if (asalId) options.push({ label: `Faktur asal (${invoiceDetail.value?.invoiceNumber})`, value: '' })
+  for (const inv of openInvoices.value) {
+    if (inv.invoiceId === asalId) continue
+    options.push({ label: `${inv.invoiceNumber} · ${ddmmyyyy(inv.invoiceDate)} · sisa ${rupiah(inv.outstanding, { bare: true })}`, value: inv.invoiceId })
+  }
+  // Mode Ubah: faktur yang sudah dipotong retur ini bisa saja tidak lagi
+  // "terbuka" (sisanya habis oleh retur ini sendiri) — tetap tampilkan.
+  if (appliedInvoiceId.value && !options.some(o => o.value === appliedInvoiceId.value)) {
+    options.push({ label: pendingAppliedLabel.value || appliedInvoiceId.value, value: appliedInvoiceId.value })
+  }
+  return options
+})
+const pendingAppliedLabel = ref('')
+
+watch([effectiveCustomerId, settlementType], async ([customerId, type]) => {
+  openInvoices.value = []
+  if (!customerId || type !== 'REDUCE_INVOICE') return
+  loadingOpenInvoices.value = true
+  try {
+    const res = await api.get<{ invoices: OpenInvoiceRow[] }>('/payments/open-invoices', {
+      invoiceType: 'SALES', partyId: customerId, limit: 200
+    })
+    openInvoices.value = res.invoices
+  } catch {
+    openInvoices.value = []
+  } finally {
+    loadingOpenInvoices.value = false
+  }
+})
+
 // ---- Validasi & submit ------------------------------------------------------
 function validate(): string | null {
+  if (sourceKind.value === 'PRE_OPENING') return validatePreOpening()
   if (!invoiceId.value || !invoiceDetail.value) return 'Cari dan pilih faktur penjualan asal dulu.'
   if (!returnDate.value) return 'Tanggal retur wajib diisi.'
   if (!settlementType.value) return 'Pilih cara penyelesaian.'
@@ -396,11 +547,51 @@ function validate(): string | null {
   return null
 }
 
+function validatePreOpening(): string | null {
+  if (!preCustomerId.value) return 'Pilih pelanggan.'
+  if (!returnDate.value) return 'Tanggal retur wajib diisi.'
+  if (!settlementType.value) return 'Pilih cara penyelesaian.'
+  if (settlementType.value === 'CASH' && !cashAccountId.value) return 'Pilih akun kas/bank.'
+  if (settlementType.value === 'REDUCE_INVOICE' && !appliedInvoiceId.value) {
+    return 'Pilih faktur yang dipotong (retur tanpa faktur tidak punya faktur asal), atau pilih Tunai.'
+  }
+  if (filledPreLines.value.length === 0) return 'Isi minimal satu baris barang.'
+  for (const [i, l] of filledPreLines.value.entries()) {
+    if (!l.productId) return `Baris ${i + 1}: pilih produk.`
+    if (!l.unitId) return `Baris ${i + 1}: pilih satuan.`
+    if (!((l.qtyInput ?? 0) > 0)) return `Baris ${i + 1}: qty wajib lebih dari 0.`
+    if (l.unitPrice === undefined || l.unitPrice < 0) return `Baris ${i + 1}: isi nilai retur per satuan.`
+  }
+  return null
+}
+
 function buildPayload(): Record<string, unknown> {
+  const applied = settlementType.value === 'REDUCE_INVOICE' && appliedInvoiceId.value
+    ? appliedInvoiceId.value
+    : undefined
+  if (sourceKind.value === 'PRE_OPENING') {
+    return {
+      customerId: preCustomerId.value,
+      appliedInvoiceId: applied,
+      returnDate: returnDate.value,
+      settlementType: settlementType.value,
+      destination: 'BAD_STOCK',
+      cashAccountId: settlementType.value === 'CASH' ? cashAccountId.value : undefined,
+      notes: notes.value || undefined,
+      lines: filledPreLines.value.map(l => ({
+        productId: l.productId,
+        unitId: l.unitId,
+        qtyInput: l.qtyInput,
+        unitPrice: l.unitPrice
+      }))
+    }
+  }
   return {
+    appliedInvoiceId: applied,
     salesInvoiceId: invoiceId.value,
     returnDate: returnDate.value,
     settlementType: settlementType.value,
+    destination: destination.value,
     cashAccountId: settlementType.value === 'CASH' ? cashAccountId.value : undefined,
     notes: notes.value || undefined,
     lines: checkedRows.value.map(r => ({
@@ -458,6 +649,12 @@ async function submit() {
 
 onMounted(async () => {
   await loadAllOptions()
+  try {
+    const config = await api.get<{ allowPreOpeningReturn: boolean }>('/sales-returns/config')
+    allowPreOpening.value = config.allowPreOpeningReturn
+  } catch {
+    allowPreOpening.value = false
+  }
   if (typeof route.query.revise === 'string') {
     await openRevise(route.query.revise, typeof route.query.reason === 'string' ? route.query.reason : '')
   } else if (props.initialOpen === 'entri') {
@@ -476,6 +673,7 @@ onMounted(async () => {
       :columns="columns"
       :filters="filters"
       :on-row-click="onRowClick"
+      :on-row-dblclick="goToDetailSelected"
       selectable
       dense
       zebra
@@ -588,6 +786,45 @@ onMounted(async () => {
 
         <div class="grid grid-cols-2 gap-y-1.5 gap-x-4">
           <UFormField
+            v-if="allowPreOpening && formMode === 'entri'"
+            label="Sumber Retur"
+            class="col-span-2"
+          >
+            <UFieldGroup>
+              <UButton
+                :color="sourceKind === 'INVOICE' ? 'primary' : 'neutral'"
+                :variant="sourceKind === 'INVOICE' ? 'solid' : 'subtle'"
+                @click="setSourceKind('INVOICE')"
+              >
+                Dari Faktur
+              </UButton>
+              <UButton
+                :color="sourceKind === 'PRE_OPENING' ? 'primary' : 'neutral'"
+                :variant="sourceKind === 'PRE_OPENING' ? 'solid' : 'subtle'"
+                @click="setSourceKind('PRE_OPENING')"
+              >
+                Tanpa Faktur (barang sebelum saldo awal)
+              </UButton>
+            </UFieldGroup>
+          </UFormField>
+
+          <UFormField
+            v-if="sourceKind === 'PRE_OPENING'"
+            label="Pelanggan"
+            required
+            class="col-span-2"
+          >
+            <UInputMenu
+              v-model="preCustomerId"
+              value-key="value"
+              :items="customerOptions"
+              placeholder="Pilih pelanggan..."
+              class="w-full"
+            />
+          </UFormField>
+
+          <UFormField
+            v-if="sourceKind === 'INVOICE'"
             label="Faktur Asal"
             required
             class="col-span-2"
@@ -622,9 +859,8 @@ onMounted(async () => {
           </UFormField>
 
           <UFormField label="Tanggal Retur">
-            <UInput
+            <DateInput
               v-model="returnDate"
-              type="date"
               class="w-full"
             />
           </UFormField>
@@ -647,6 +883,47 @@ onMounted(async () => {
                 @click="setSettlementType('CASH')"
               >
                 Tunai
+              </UButton>
+            </UFieldGroup>
+          </UFormField>
+
+          <UFormField
+            v-if="settlementType === 'REDUCE_INVOICE'"
+            label="Dipotongkan ke Faktur"
+            :required="sourceKind === 'PRE_OPENING'"
+            class="col-span-2"
+            hint="Faktur yang sisa tagihannya dikurangi retur ini — boleh faktur lain milik pelanggan yang sama (mis. faktur hari ini dipotong retur barang faktur kemarin)."
+          >
+            <USelect
+              v-model="appliedInvoiceId"
+              :items="appliedInvoiceOptions"
+              :loading="loadingOpenInvoices"
+              :disabled="!effectiveCustomerId"
+              :placeholder="effectiveCustomerId ? (sourceKind === 'PRE_OPENING' ? 'Pilih faktur terbuka...' : 'Faktur asal') : 'Pilih faktur/pelanggan dulu'"
+              class="w-full"
+            />
+          </UFormField>
+
+          <UFormField
+            v-if="sourceKind === 'INVOICE'"
+            label="Tujuan Barang"
+            required
+            class="col-span-2"
+          >
+            <UFieldGroup>
+              <UButton
+                :color="destination === 'BAD_STOCK' ? 'primary' : 'neutral'"
+                :variant="destination === 'BAD_STOCK' ? 'solid' : 'subtle'"
+                @click="destination = 'BAD_STOCK'"
+              >
+                Bad Stock (rusak / retur biasa)
+              </UButton>
+              <UButton
+                :color="destination === 'STORE' ? 'primary' : 'neutral'"
+                :variant="destination === 'STORE' ? 'solid' : 'subtle'"
+                @click="destination = 'STORE'"
+              >
+                Stok Toko (ditolak saat pengiriman)
               </UButton>
             </UFieldGroup>
           </UFormField>
@@ -676,16 +953,125 @@ onMounted(async () => {
         </div>
 
         <UAlert
+          v-if="destination === 'BAD_STOCK'"
           color="info"
           variant="subtle"
           icon="i-lucide-warehouse"
           title="Barang masuk Gudang Barang Rusak (Bad Stock)"
           description="Bukan stok jual — jangan dicari di stok toko. Barang otomatis pindah ke Bad Stock dan baru bisa dijual lagi setelah otorisasi supervisor."
         />
+        <UAlert
+          v-else
+          color="warning"
+          variant="subtle"
+          icon="i-lucide-truck"
+          title="Barang kembali ke Stok Toko (bisa dijual lagi)"
+          description="Hanya untuk barang yang DITOLAK pelanggan saat pengiriman dan dibawa balik dalam keadaan baik (mis. diantar 100, diterima 70 → retur 30). Barang rusak tetap pilih Bad Stock."
+        />
       </template>
 
       <template #lines>
-        <div class="flex flex-col gap-2">
+        <div
+          v-if="sourceKind === 'PRE_OPENING'"
+          class="flex flex-col gap-2"
+        >
+          <span class="text-sm font-medium">Barang Diretur (masuk Bad Stock)</span>
+          <UAlert
+            color="warning"
+            variant="subtle"
+            icon="i-lucide-history"
+            description="Khusus barang yang terjual SEBELUM saldo awal (tidak ada fakturnya di program). Harga pokok diambil otomatis dari harga pokok terakhir produk; nilai retur per satuan diketik sesuai kesepakatan dengan pelanggan."
+          />
+          <table class="w-full text-sm">
+            <thead>
+              <tr class="text-left text-muted border-b border-default">
+                <th class="py-1 pr-2 font-medium">
+                  Produk
+                </th>
+                <th class="py-1 pr-2 font-medium w-36">
+                  Satuan
+                </th>
+                <th class="py-1 pr-2 font-medium w-32 text-right">
+                  Qty
+                </th>
+                <th class="py-1 pr-2 font-medium w-44 text-right">
+                  Nilai Retur / Satuan
+                </th>
+                <th class="py-1 pr-2 font-medium w-36 text-right">
+                  Jumlah
+                </th>
+                <th class="w-10" />
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="line in preLines"
+                :key="line.key"
+                class="border-b border-default"
+              >
+                <td class="py-1 pr-2">
+                  <UInputMenu
+                    v-model="line.productId"
+                    value-key="value"
+                    :items="productOptions"
+                    placeholder="Pilih produk..."
+                    class="w-full"
+                    @update:model-value="onPreProductChange(line)"
+                  />
+                </td>
+                <td class="py-1 pr-2">
+                  <USelect
+                    v-model="line.unitId"
+                    :items="unitOptionsFor(line.productId)"
+                    placeholder="Satuan"
+                    class="w-full"
+                  />
+                </td>
+                <td class="py-1 pr-2">
+                  <QtyInput
+                    v-model="line.qtyInput"
+                    placeholder="0"
+                    :min="0"
+                  />
+                </td>
+                <td class="py-1 pr-2">
+                  <MoneyInput
+                    v-model="line.unitPrice"
+                    placeholder="0"
+                  />
+                </td>
+                <td class="py-1 pr-2 text-right tabular-nums">
+                  {{ rupiah((line.qtyInput ?? 0) * (line.unitPrice ?? 0), { bare: true }) }}
+                </td>
+                <td class="py-1">
+                  <UButton
+                    icon="i-lucide-trash-2"
+                    color="neutral"
+                    variant="ghost"
+                    size="xs"
+                    aria-label="Hapus baris"
+                    @click="removePreLine(line.key)"
+                  />
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <div>
+            <UButton
+              icon="i-lucide-plus"
+              color="neutral"
+              variant="subtle"
+              size="sm"
+              @click="addPreLine"
+            >
+              Tambah Baris
+            </UButton>
+          </div>
+        </div>
+        <div
+          v-else
+          class="flex flex-col gap-2"
+        >
           <span class="text-sm font-medium">Baris Faktur Asal</span>
 
           <UEmpty
@@ -756,6 +1142,15 @@ onMounted(async () => {
 
       <template #totals>
         <TotalsBar
+          v-if="sourceKind === 'PRE_OPENING'"
+          :items="[
+            { label: 'Item', value: String(filledPreLines.length) },
+            { label: 'Qty', value: qtyFmt(filledPreLines.reduce((s, l) => s + (l.qtyInput ?? 0), 0)) },
+            { label: 'Total Nilai Retur', value: rupiah(preTotal, { bare: true }), emphasize: true }
+          ]"
+        />
+        <TotalsBar
+          v-else
           :items="[
             { label: 'Item', value: String(checkedRows.length) },
             { label: 'Qty', value: qtyFmt(checkedRows.reduce((s, r) => s + (r.qtyReturn ?? 0), 0)) },
@@ -783,7 +1178,7 @@ onMounted(async () => {
             variant="subtle"
             icon="i-lucide-check-circle-2"
             :title="`Retur ${result.salesReturn.returnNumber} tersimpan`"
-            :description="`Total ${rupiah(Number(result.salesReturn.totalAmount))} · Harga pokok ${rupiah(Number(result.salesReturn.costBasisAmount))} · Barang sudah masuk Gudang Barang Rusak (Bad Stock)`"
+            :description="`Total ${rupiah(Number(result.salesReturn.totalAmount))} · Harga pokok ${rupiah(Number(result.salesReturn.costBasisAmount))} · ${result.salesReturn.destination === 'STORE' ? 'Barang sudah kembali ke Stok Toko' : 'Barang sudah masuk Gudang Barang Rusak (Bad Stock)'}`"
           />
           <DataTable
             :rows="result.lines as unknown as Record<string, unknown>[]"

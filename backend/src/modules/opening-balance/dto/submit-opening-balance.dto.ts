@@ -38,6 +38,15 @@ export class OpeningStockLineDto {
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
   lineValue?: number;
+
+  /**
+   * Supplier asal lot (feedback testing 10 Des 2026 #15) — dipakai untuk
+   * saldo awal Bad Stock supaya barangnya bisa diretur ke supplier
+   * (Retur Pembelian memfilter stock_cost_lots.supplier_id).
+   */
+  @IsOptional()
+  @IsUUID()
+  supplierId?: string;
 }
 
 export class OpeningReceivableLineDto {
@@ -72,7 +81,30 @@ export class OpeningPayableLineDto {
 // SELALU dari settings.opening_balance_date (CLAUDE.md §3), tidak boleh
 // dikirim client. Ini yang membuat pengecualian tanggal (PeriodLockValidator
 // §2.9) tetap "satu, bernama", bukan celah untuk tanggal bebas.
+// Titipan saldo awal (12 Des 2026, feedback testing #11) — barang yang sudah
+// dibeli & dibayar pelanggan SEBELUM saldo awal, masih disimpan di toko.
+// Tidak ada stok/lot/jurnal (barangnya bukan milik toko, CLAUDE.md §3
+// "Gudang"); hanya mutasi TITIPAN_PELANGGAN bertanda is_opening_balance.
+export class OpeningTitipanLineDto {
+  @IsUUID()
+  customerId: string;
+
+  @IsUUID()
+  productId: string;
+
+  @Type(() => Number)
+  @IsNumber()
+  @IsPositive()
+  qtyBaseUnit: number;
+}
+
 export class SubmitOpeningBalanceDto {
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => OpeningTitipanLineDto)
+  titipanLines?: OpeningTitipanLineDto[];
+
   @IsOptional()
   @IsArray()
   @ValidateNested({ each: true })

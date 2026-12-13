@@ -86,8 +86,9 @@ interface SalesOrderDetailResponse {
   customerId: string
   // PJ (penanggung jawab) atas SO ini (koreksi 02 Okt 2026) -- faktur
   // PENGIRIMAN mengambil salesman dari sini, terkunci (lihat
-  // onSalesOrderSelected()/prefillFromSalesOrder() di bawah).
-  salesmanId: string
+  // onSalesOrderSelected()/prefillFromSalesOrder() di bawah). Null = SO
+  // tanpa salesman (opsional sejak feedback 10 Des 2026 #1) -> diisi manual.
+  salesmanId: string | null
   status: 'OPEN' | 'CONVERTED'
   lines: SalesOrderLineDetail[]
 }
@@ -262,6 +263,25 @@ const customerId = ref<string | undefined>(undefined)
 const salesChannel = ref<SalesChannel>('TOKO')
 const salesOrderId = ref<string | undefined>(undefined)
 const salesmanId = ref<string | undefined>(undefined)
+// Feedback testing 10 Des 2026 #1: salesman SO opsional. Salesman faktur
+// PENGIRIMAN hanya terkunci kalau SO yang dipilih MEMANG punya salesman;
+// SO tanpa salesman -> diisi manual (backend resolveSalesman() sama).
+const soSalesmanLocked = ref(false)
+const salesmanLocked = computed(() =>
+  salesChannel.value === 'PENGIRIMAN' && (!salesOrderId.value || soSalesmanLocked.value))
+watch(() => salesOrderId.value, async (id) => {
+  if (!id) {
+    soSalesmanLocked.value = false
+    return
+  }
+  try {
+    const so = await api.get<SalesOrderDetailResponse>(`/sales-orders/${id}`)
+    if (salesOrderId.value === id) soSalesmanLocked.value = !!so.salesmanId
+  } catch {
+    // Biarkan terkunci; pesan galat SO ditangani alur pemilihan SO.
+    soSalesmanLocked.value = true
+  }
+})
 const invoiceDate = ref(todayIso())
 const termDays = ref<number>(0)
 // Diskon faktur RUPIAH (dihidupkan lagi 9 Des 2026) -- potongan harga atas
@@ -513,8 +533,10 @@ async function onSalesOrderSelected(v: string | number | boolean | undefined) {
   // SO yang baru dipilih, beda dari baris produk di bawah yang dilindungi
   // "jangan timpa kalau operator sudah mulai mengisi sendiri". Salesman
   // tidak pernah diketik manual untuk PENGIRIMAN, jadi tidak ada isian
-  // operator yang bisa ditimpa di sini.
-  salesmanId.value = so.salesmanId
+  // operator yang bisa ditimpa di sini. SO tanpa salesman -> kosong, diisi
+  // manual (feedback 10 Des 2026 #1).
+  soSalesmanLocked.value = !!so.salesmanId
+  salesmanId.value = so.salesmanId ?? undefined
 
   if (!customerId.value) {
     const cId = salesOrderCustomerMap.value.get(soId) ?? so.customerId
@@ -554,7 +576,8 @@ async function prefillFromSalesOrder(soId: string) {
     salesOrderId.value = so.id
     // Salesman terkunci ikut SO (koreksi 02 Okt 2026) -- sales_orders
     // sekarang menyimpan PJ-nya sendiri, diteruskan apa adanya ke faktur.
-    salesmanId.value = so.salesmanId
+    soSalesmanLocked.value = !!so.salesmanId
+    salesmanId.value = so.salesmanId ?? undefined
     lines.value = so.lines.map(l => ({
       productId: l.productId,
       unitId: l.unitId,
@@ -762,7 +785,8 @@ const lineColumns: Column<LineRow & Record<string, unknown>>[] = [
 function validate(): string | null {
   if (!customerId.value) return 'Pilih pelanggan.'
   if (!salesmanId.value) {
-    return salesChannel.value === 'PENGIRIMAN' ? 'Pilih Sales Order (salesman mengikuti PJ-nya).' : 'Pilih salesman.'
+    if (salesChannel.value === 'PENGIRIMAN' && !salesOrderId.value) return 'Pilih Sales Order (salesman mengikuti PJ-nya).'
+    return 'Pilih salesman.'
   }
   if (!invoiceDate.value) return 'Tanggal faktur wajib diisi.'
   if (lines.value.length === 0) return 'Isi minimal satu baris produk dengan qty lebih dari 0.'
@@ -956,6 +980,7 @@ onMounted(async () => {
       :columns="columns"
       :filters="filters"
       :on-row-click="onRowClick"
+      :on-row-dblclick="goToDetailSelected"
       selectable
       dense
       zebra
@@ -1173,13 +1198,13 @@ onMounted(async () => {
           <UFormField
             label="Salesman"
             required
-            :hint="salesChannel === 'PENGIRIMAN' ? 'Mengikuti PJ Sales Order, tidak bisa diubah di sini.' : undefined"
+            :hint="salesmanLocked ? 'Mengikuti PJ Sales Order, tidak bisa diubah di sini.' : (salesChannel === 'PENGIRIMAN' ? 'Sales Order ini tanpa salesman — pilih manual.' : undefined)"
           >
             <UInputMenu
               v-model="salesmanId"
               value-key="value"
               :items="salesmanOptions"
-              :disabled="salesChannel === 'PENGIRIMAN'"
+              :disabled="salesmanLocked"
               placeholder="Pilih salesman..."
               class="w-full"
             />
@@ -1238,9 +1263,8 @@ onMounted(async () => {
             label="Tgl Faktur"
             required
           >
-            <UInput
+            <DateInput
               v-model="invoiceDate"
-              type="date"
               class="w-full"
             />
           </UFormField>
@@ -1297,6 +1321,7 @@ onMounted(async () => {
             :rows="lines as unknown as Record<string, unknown>[]"
             :columns="lineColumns as Column<Record<string, unknown>>[]"
             :on-row-click="onLineRowClick"
+            :on-row-dblclick="openLineEditSelected"
             selectable
             dense
             zebra

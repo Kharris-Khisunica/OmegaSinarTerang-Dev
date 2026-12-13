@@ -43,8 +43,10 @@ export class SalesOrder {
   // klien: orang yang menjadi PJ SO harus beda dari yang mengecek barang
   // saat diangkut — sistem ini belum membangun pengecekan itu, field ini
   // murni pondasi pencatatan siapa PJ-nya.
-  @Column({ name: 'salesman_id', type: 'uuid' })
-  salesmanId: string;
+  // Nullable sejak feedback testing 10 Des 2026 #1 (migration
+  // MakeSalesOrderSalesmanOptional1785080602990).
+  @Column({ name: 'salesman_id', type: 'uuid', nullable: true })
+  salesmanId: string | null;
 
   @Column({
     type: 'enum',

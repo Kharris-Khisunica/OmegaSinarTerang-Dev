@@ -79,9 +79,15 @@ const SETTING_META: Record<string, SettingMeta> = {
     label: 'Ambang Persetujuan Pengeluaran Kas',
     description: 'Pengeluaran dari akun kas yang ditandai "butuh persetujuan" (mis. Kas Besar, bank) DI ATAS nominal ini wajib disetujui Supervisor/Master. Rp0 berarti setiap pengeluaran dari akun tersebut butuh persetujuan.',
     type: 'currency'
+  },
+  // 12 Des 2026 — retur tanpa faktur SEMENTARA (barang sebelum saldo awal).
+  allow_pre_opening_sales_return: {
+    label: 'Izinkan Retur Penjualan Tanpa Faktur',
+    description: 'Untuk barang BS yang terjual SEBELUM saldo awal (tidak ada fakturnya di program). Matikan begitu stok lama sudah habis — sesudah itu setiap Retur Penjualan wajib menunjuk faktur asal.',
+    type: 'boolean'
   }
 }
-const SETTING_ORDER = ['company_is_pkp', 'tax_calculation_mode', 'backdate_max_days', 'aging_bucket_days', 'cash_outflow_approval_threshold']
+const SETTING_ORDER = ['company_is_pkp', 'tax_calculation_mode', 'backdate_max_days', 'aging_bucket_days', 'cash_outflow_approval_threshold', 'allow_pre_opening_sales_return']
 
 const api = useApi()
 const toast = useToast()

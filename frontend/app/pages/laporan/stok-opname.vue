@@ -284,9 +284,8 @@ async function submitVoid() {
 
     <div class="flex items-end gap-2 flex-wrap">
       <UFormField label="Tanggal Hitung">
-        <UInput
+        <DateInput
           v-model="countDate"
-          type="date"
         />
       </UFormField>
       <UFormField

@@ -272,6 +272,7 @@ onMounted(loadAccounts)
       endpoint="/cash-transfers"
       :columns="columns"
       :on-row-click="onRowClick"
+      :on-row-dblclick="openDetailSelected"
       selectable
       dense
       zebra
@@ -439,9 +440,8 @@ onMounted(loadAccounts)
         />
 
         <UFormField label="Tanggal">
-          <UInput
+          <DateInput
             v-model="form.transferDate"
-            type="date"
             class="w-full"
             @update:model-value="markDirty"
           />

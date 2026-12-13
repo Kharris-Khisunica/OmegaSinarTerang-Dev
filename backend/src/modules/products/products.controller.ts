@@ -6,10 +6,12 @@ import {
   Patch,
   Post,
   Query,
+  Req,
 } from '@nestjs/common';
 import { Role } from '../../common/enums/role.enum';
 import { Audit } from '../audit/decorators/audit.decorator';
 import { Roles } from '../auth/decorators/roles.decorator';
+import { AuthenticatedUser } from '../auth/types/jwt-payload.interface';
 import { CreateProductDto } from './dto/create-product.dto';
 import { ProductQueryDto } from './dto/product-query.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
@@ -19,9 +21,17 @@ import { ProductsService } from './products.service';
 export class ProductsController {
   constructor(private readonly productsService: ProductsService) {}
 
+  // includeCost=true (feedback testing 10 Des #7) hanya dihormati untuk
+  // MASTER/SUPERVISOR; OPERATOR tetap menerima daftar tanpa harga pokok.
   @Get()
-  findAll(@Query() query: ProductQueryDto) {
-    return this.productsService.findAll(query);
+  findAll(
+    @Query() query: ProductQueryDto,
+    @Req() req: { user: AuthenticatedUser },
+  ) {
+    const includeCost =
+      query.includeCost === true &&
+      (req.user.role === Role.MASTER || req.user.role === Role.SUPERVISOR);
+    return this.productsService.findAll(query, includeCost);
   }
 
   @Get(':id')

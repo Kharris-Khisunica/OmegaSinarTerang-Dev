@@ -499,9 +499,8 @@ async function submitDeliveryOrder() {
             label="Tanggal Kirim"
             required
           >
-            <UInput
+            <DateInput
               v-model="deliveryDate"
-              type="date"
               class="w-full"
             />
           </UFormField>

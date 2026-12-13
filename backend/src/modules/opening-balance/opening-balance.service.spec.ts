@@ -1,4 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
+import { WarehouseMutation } from '../warehouse-mutations/entities/warehouse-mutation.entity';
+import { WarehouseMutationLine } from '../warehouse-mutations/entities/warehouse-mutation-line.entity';
 import * as bcrypt from 'bcrypt';
 import { DataSource } from 'typeorm';
 import { Role } from '../../common/enums/role.enum';
@@ -72,6 +74,8 @@ describe('OpeningBalanceService', () => {
         StockMovement,
         StockCostLot,
         StockCostConsumption,
+        WarehouseMutation,
+        WarehouseMutationLine,
       ],
     });
     await dataSource.initialize();
@@ -100,6 +104,7 @@ describe('OpeningBalanceService', () => {
       arAccountResolverService,
       periodLockValidatorService,
       accountResolverService,
+      new DocumentCounterService(),
     );
 
     const settingRows: { value: string }[] = await dataSource.query(
@@ -180,6 +185,11 @@ describe('OpeningBalanceService', () => {
         [originalOpeningBalanceDate],
       );
     }
+    await dataSource.query(
+      `DELETE FROM warehouse_mutations
+        WHERE to_warehouse_id IN (SELECT id FROM warehouses WHERE customer_id = $1)`,
+      [customerId],
+    );
     if (createdEntryIds.length > 0) {
       await dataSource.query(`DELETE FROM journal_entries WHERE id = ANY($1)`, [
         createdEntryIds,
@@ -202,6 +212,9 @@ describe('OpeningBalanceService', () => {
         createdProductIds,
       ]);
     }
+    await dataSource.query('DELETE FROM warehouses WHERE customer_id = $1', [
+      customerId,
+    ]);
     await dataSource.query('DELETE FROM warehouses WHERE id = $1', [
       storeWarehouseId,
     ]);
@@ -254,7 +267,7 @@ describe('OpeningBalanceService', () => {
     };
 
     const result = await service.submit(dto, userId);
-    createdEntryIds.push(result.journalEntry.id);
+    createdEntryIds.push(result.journalEntry!.id);
 
     expect(result.stockMovements).toHaveLength(3);
 
@@ -267,7 +280,7 @@ describe('OpeningBalanceService', () => {
     const ledgerRows: { total: string }[] = await dataSource.query(
       `SELECT SUM(debit_amount) AS total FROM journal_entry_lines
        WHERE journal_entry_id = $1 AND account_id = $2`,
-      [result.journalEntry.id, persediaanAccountId],
+      [result.journalEntry!.id, persediaanAccountId],
     );
     const ledgerTotal = Number(ledgerRows[0].total);
 
@@ -278,7 +291,7 @@ describe('OpeningBalanceService', () => {
       await dataSource.query(
         `SELECT SUM(debit_amount) AS total_debit, SUM(credit_amount) AS total_credit
          FROM journal_entry_lines WHERE journal_entry_id = $1`,
-        [result.journalEntry.id],
+        [result.journalEntry!.id],
       );
     expect(Number(balanceRows[0].total_debit)).toBe(
       Number(balanceRows[0].total_credit),
@@ -302,17 +315,17 @@ describe('OpeningBalanceService', () => {
     };
 
     const result = await service.submit(dto, userId);
-    createdEntryIds.push(result.journalEntry.id);
+    createdEntryIds.push(result.journalEntry!.id);
 
     // Total Debit = 10.000 (Persediaan) + 5.000 (Piutang) = 15.000
     // Total Kredit = 3.000 (Hutang) + 12.000 (plug Modal) = 15.000
-    expect(result.journalEntry.lines).toHaveLength(4);
+    expect(result.journalEntry!.lines).toHaveLength(4);
 
     const balanceRows: { total_debit: string; total_credit: string }[] =
       await dataSource.query(
         `SELECT SUM(debit_amount) AS total_debit, SUM(credit_amount) AS total_credit
          FROM journal_entry_lines WHERE journal_entry_id = $1`,
-        [result.journalEntry.id],
+        [result.journalEntry!.id],
       );
     expect(Number(balanceRows[0].total_debit)).toBe(15_000);
     expect(Number(balanceRows[0].total_credit)).toBe(15_000);
@@ -338,6 +351,48 @@ describe('OpeningBalanceService', () => {
         userId,
       ),
     ).rejects.toThrow(BadRequestException);
+  });
+
+  it('titipanLines saja -> mutasi titipan saldo awal tanpa faktur, tanpa jurnal & tanpa stok', async () => {
+    const productId = await createTestProduct('Titipan');
+    const result = await service.submit(
+      {
+        titipanLines: [{ customerId, productId, qtyBaseUnit: 24 }],
+      },
+      userId,
+    );
+    expect(result.journalEntry).toBeNull();
+    expect(result.stockMovements).toHaveLength(0);
+    expect(result.titipanMutationNumbers).toHaveLength(1);
+
+    const rows: {
+      mutation_date: string;
+      is_opening_balance: boolean;
+      sales_invoice_id: string | null;
+      qty_base_unit: string;
+      warehouse_type: string;
+    }[] = await dataSource.query(
+      `SELECT to_char(wm.mutation_date, 'YYYY-MM-DD') AS mutation_date,
+              wm.is_opening_balance, wm.sales_invoice_id, wml.qty_base_unit,
+              w.warehouse_type
+         FROM warehouse_mutations wm
+         JOIN warehouse_mutation_lines wml ON wml.mutation_id = wm.id
+         JOIN warehouses w ON w.id = wm.to_warehouse_id
+        WHERE wm.mutation_number = $1`,
+      [result.titipanMutationNumbers[0]],
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].mutation_date).toBe(openingDateString);
+    expect(rows[0].is_opening_balance).toBe(true);
+    expect(rows[0].sales_invoice_id).toBeNull();
+    expect(Number(rows[0].qty_base_unit)).toBe(24);
+    expect(rows[0].warehouse_type).toBe('TITIPAN_PELANGGAN');
+
+    const movements: { count: string }[] = await dataSource.query(
+      `SELECT COUNT(*)::text AS count FROM stock_movements WHERE product_id = $1`,
+      [productId],
+    );
+    expect(Number(movements[0].count)).toBe(0);
   });
 
   it('GET verify() -> difference 0 setelah semua submit di atas', async () => {

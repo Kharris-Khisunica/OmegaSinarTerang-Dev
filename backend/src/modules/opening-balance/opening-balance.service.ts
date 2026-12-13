@@ -11,14 +11,32 @@ import { Customer } from '../customers/entities/customer.entity';
 import { JournalEntry } from '../journal-entries/entities/journal-entry.entity';
 import { Supplier } from '../suppliers/entities/supplier.entity';
 import {
+  Warehouse,
+  WarehouseType,
+} from '../warehouses/entities/warehouse.entity';
+import {
   StockMovement,
   StockMovementType,
 } from '../stock/entities/stock-movement.entity';
-import { SubmitOpeningBalanceDto } from './dto/submit-opening-balance.dto';
+import { DocumentCounterService } from '../../core/document-counter/document-counter.service';
+import {
+  WarehouseMutation,
+  WarehouseMutationPostingStatus,
+  WarehouseMutationPrintStatus,
+  WarehouseMutationType,
+} from '../warehouse-mutations/entities/warehouse-mutation.entity';
+import { WarehouseMutationLine } from '../warehouse-mutations/entities/warehouse-mutation-line.entity';
+import {
+  OpeningTitipanLineDto,
+  SubmitOpeningBalanceDto,
+} from './dto/submit-opening-balance.dto';
 
 export interface OpeningBalanceSubmitResult {
   stockMovements: StockMovement[];
-  journalEntry: JournalEntry;
+  /** NULL kalau yang disubmit hanya titipan (tidak ada nilai untuk dijurnal). */
+  journalEntry: JournalEntry | null;
+  /** Nomor mutasi titipan saldo awal (GD), satu per pelanggan. */
+  titipanMutationNumbers: string[];
 }
 
 export interface OpeningBalanceVerifyResult {
@@ -59,6 +77,7 @@ export class OpeningBalanceService {
     private readonly arAccountResolverService: ArAccountResolverService,
     private readonly periodLockValidatorService: PeriodLockValidatorService,
     private readonly accountResolverService: AccountResolverService,
+    private readonly documentCounterService: DocumentCounterService,
   ) {}
 
   async submit(
@@ -68,13 +87,15 @@ export class OpeningBalanceService {
     const stockLines = dto.stockLines ?? [];
     const receivableLines = dto.receivableLines ?? [];
     const payableLines = dto.payableLines ?? [];
+    const titipanLines = dto.titipanLines ?? [];
     if (
       stockLines.length === 0 &&
       receivableLines.length === 0 &&
-      payableLines.length === 0
+      payableLines.length === 0 &&
+      titipanLines.length === 0
     ) {
       throw new BadRequestException(
-        'Saldo awal butuh minimal satu baris (stok, piutang, atau hutang).',
+        'Saldo awal butuh minimal satu baris (stok, piutang, hutang, atau titipan).',
       );
     }
 
@@ -90,6 +111,36 @@ export class OpeningBalanceService {
         manager,
       );
 
+      // Saldo awal stok hanya ke STORE atau BAD_STOCK (feedback testing
+      // 10 Des 2026 #15). TITIPAN_PELANGGAN bukan milik toko — tidak
+      // pernah punya lot/jurnal (CLAUDE.md §3 "Gudang").
+      const warehouseIds = [...new Set(stockLines.map((l) => l.warehouseId))];
+      for (const warehouseId of warehouseIds) {
+        const wh = await manager.findOne(Warehouse, {
+          where: { id: warehouseId },
+        });
+        if (
+          !wh ||
+          (wh.warehouseType !== WarehouseType.STORE &&
+            wh.warehouseType !== WarehouseType.BAD_STOCK)
+        ) {
+          throw new BadRequestException(
+            'Saldo awal stok hanya boleh ke gudang Toko (STORE) atau Bad Stock.',
+          );
+        }
+      }
+      for (const line of stockLines) {
+        if (!line.supplierId) continue;
+        const supplier = await manager.findOne(Supplier, {
+          where: { id: line.supplierId },
+        });
+        if (!supplier) {
+          throw new BadRequestException(
+            `Supplier ${line.supplierId} tidak ditemukan.`,
+          );
+        }
+      }
+
       const stockMovements: StockMovement[] = [];
       for (const line of stockLines) {
         const movement = await this.stockRecorderService.recordIn(
@@ -101,6 +152,7 @@ export class OpeningBalanceService {
             lotDate: openingDate,
             movementDate: openingDate,
             movementType: StockMovementType.OPENING,
+            supplierId: line.supplierId ?? null,
             sourceType: 'OPENING_BALANCE',
             createdBy: userId,
           },
@@ -244,19 +296,30 @@ export class OpeningBalanceService {
         }
       }
 
-      const journalEntry = await this.journalPosterService.post(
-        {
-          entryDate: openingDate,
-          description: 'Saldo Awal',
-          sourceType: 'OPENING_BALANCE',
-          sourceId: null,
-          createdBy: userId,
-          lines: journalLines,
-        },
+      // Submit yang hanya berisi titipan tidak punya nilai untuk dijurnal.
+      const journalEntry =
+        journalLines.length > 0
+          ? await this.journalPosterService.post(
+              {
+                entryDate: openingDate,
+                description: 'Saldo Awal',
+                sourceType: 'OPENING_BALANCE',
+                sourceId: null,
+                createdBy: userId,
+                lines: journalLines,
+              },
+              manager,
+            )
+          : null;
+
+      const titipanMutationNumbers = await this.postOpeningTitipan(
+        titipanLines,
+        openingDate,
+        userId,
         manager,
       );
 
-      return { stockMovements, journalEntry };
+      return { stockMovements, journalEntry, titipanMutationNumbers };
     });
   }
 
@@ -321,6 +384,109 @@ export class OpeningBalanceService {
     };
   }
 
+  /**
+   * Titipan saldo awal (12 Des 2026, feedback testing #11): satu mutasi
+   * TITIPAN_PELANGGAN per pelanggan, STORE -> gudang titipan pelanggan itu,
+   * bertanggal saldo awal, tanpa faktur (is_opening_balance = true) dan —
+   * pola sama WarehouseMutationsService.processTitipan() — TANPA
+   * stock_movements/lot/jurnal: barangnya sudah milik pelanggan. Barang ini
+   * karena itu TIDAK boleh ikut dihitung di sheet Stok. Salah input: perintah
+   * `batal-titipan <nomor GD>` di scripts/void-opening-balance.ts (mutasi
+   * gudang tidak punya VOID di layar), lalu impor ulang sheet "Titipan".
+   */
+  private async postOpeningTitipan(
+    lines: OpeningTitipanLineDto[],
+    openingDate: Date,
+    userId: string,
+    manager: EntityManager,
+  ): Promise<string[]> {
+    if (lines.length === 0) return [];
+    const store = await manager.findOne(Warehouse, {
+      where: { warehouseType: WarehouseType.STORE, isDefault: true },
+    });
+    if (!store) {
+      throw new BadRequestException(
+        'Gudang Toko (STORE) default tidak ditemukan.',
+      );
+    }
+    const byCustomer = new Map<string, OpeningTitipanLineDto[]>();
+    for (const line of lines) {
+      byCustomer.set(line.customerId, [
+        ...(byCustomer.get(line.customerId) ?? []),
+        line,
+      ]);
+    }
+    const numbers: string[] = [];
+    for (const [customerId, customerLines] of byCustomer) {
+      const customer = await manager.findOne(Customer, {
+        where: { id: customerId },
+      });
+      if (!customer) {
+        throw new BadRequestException(
+          `Pelanggan ${customerId} tidak ditemukan.`,
+        );
+      }
+      let titipanWarehouse = await manager.findOne(Warehouse, {
+        where: {
+          warehouseType: WarehouseType.TITIPAN_PELANGGAN,
+          customerId: customer.id,
+        },
+      });
+      if (!titipanWarehouse) {
+        // Pola sama WarehouseMutationsService.getOrCreateTitipanWarehouse().
+        titipanWarehouse = await manager.save(
+          Warehouse,
+          manager.create(Warehouse, {
+            name: `Titipan Pelanggan - ${customer.name}`,
+            warehouseType: WarehouseType.TITIPAN_PELANGGAN,
+            customerId: customer.id,
+            isDefault: false,
+            isActive: true,
+          }),
+        );
+      }
+      const mutationNumber = await this.documentCounterService.getNextNumber(
+        'WAREHOUSE_MUTATION',
+        openingDate,
+        manager,
+      );
+      const mutation = await manager.save(
+        WarehouseMutation,
+        manager.create(WarehouseMutation, {
+          mutationNumber,
+          mutationDate: toDateOnly(openingDate),
+          mutationType: WarehouseMutationType.TITIPAN_PELANGGAN,
+          fromWarehouseId: store.id,
+          toWarehouseId: titipanWarehouse.id,
+          salesInvoiceId: null,
+          isOpeningBalance: true,
+          notes: 'Saldo awal titipan (barang dibeli sebelum saldo awal)',
+          postingStatus: WarehouseMutationPostingStatus.POSTED,
+          printStatus: WarehouseMutationPrintStatus.NOT_PRINTED,
+          createdBy: userId,
+        }),
+      );
+      let lineOrder = 1;
+      for (const line of customerLines) {
+        await manager.save(
+          WarehouseMutationLine,
+          manager.create(WarehouseMutationLine, {
+            mutationId: mutation.id,
+            lineOrder: lineOrder++,
+            productId: line.productId,
+            salesInvoiceLineId: null,
+            qtyBaseUnit: line.qtyBaseUnit.toFixed(4),
+            unitCost: null,
+            movementOutId: null,
+            movementInId: null,
+          }),
+        );
+      }
+      numbers.push(mutationNumber);
+    }
+    return numbers;
+  }
+
   private async resolveOpeningDate(manager: EntityManager): Promise<Date> {
     const rows: { value: string }[] = await manager.query(
       `SELECT value FROM settings WHERE key = 'opening_balance_date'`,
@@ -334,6 +500,11 @@ export class OpeningBalanceService {
     const [year, month, day] = raw.split('-').map(Number);
     return new Date(Date.UTC(year, month - 1, day));
   }
+}
+
+// Komponen UTC — openingDate dibentuk Date.UTC (resolveOpeningDate).
+function toDateOnly(date: Date): string {
+  return date.toISOString().slice(0, 10);
 }
 
 function roundToCents(value: number): number {

@@ -6,6 +6,7 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { CreateSalesOrderLineDto } from './create-sales-order-line.dto';
@@ -23,10 +24,12 @@ export class UpdateSalesOrderDto {
 
   // PJ boleh dikoreksi selama SO masih OPEN — belum mengikat apa pun
   // (§3 "Sales Order tidak menahan stok"), beda dari sales_invoices yang
-  // menguncinya setelah SO terpakai.
+  // menguncinya setelah SO terpakai. `null` = kosongkan PJ (opsional sejak
+  // feedback testing 10 Des 2026 #1).
   @IsOptional()
+  @ValidateIf((_o, v) => v !== null)
   @IsUUID()
-  salesmanId?: string;
+  salesmanId?: string | null;
 
   @IsOptional()
   @IsString()

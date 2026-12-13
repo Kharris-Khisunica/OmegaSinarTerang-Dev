@@ -60,6 +60,12 @@ export class WarehouseMutation {
   @Column({ type: 'text', nullable: true })
   notes: string | null;
 
+  // Titipan saldo awal (12 Des 2026, feedback testing #11): barang yang sudah
+  // dibeli sebelum saldo awal — tanpa faktur di sistem (sales_invoice_id
+  // NULL, CHECK di DB). Dibuat OpeningBalanceService.submit().
+  @Column({ name: 'is_opening_balance', type: 'boolean', default: false })
+  isOpeningBalance: boolean;
+
   @Column({
     name: 'posting_status',
     type: 'enum',

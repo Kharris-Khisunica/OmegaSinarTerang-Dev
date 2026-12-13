@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
+import { assertInvoiceNotOffset } from '../compensations/invoice-offset-guard';
 import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, Repository } from 'typeorm';
 import { AccountResolverService } from '../../core/account-resolver/account-resolver.service';
@@ -745,13 +746,16 @@ export class PurchaseInvoicesService {
         userId: user.sub,
         manager,
         reversalDescription: `Pembalik revisi faktur pembelian ${existing.invoiceNumber}`,
-        beforeReverse: (manager) =>
-          this.stockRecorderService.assertLotsUnconsumed(
+        beforeReverse: async (manager) => {
+          await this.stockRecorderService.assertLotsUnconsumed(
             'PURCHASE_INVOICE',
             id,
             manager,
             'Barang dari faktur ini sudah terjual sebagian — tidak bisa direvisi. Gunakan Retur Pembelian.',
-          ),
+          );
+          // Faktur yang sudah dikompensasi (12 Des 2026).
+          await assertInvoiceNotOffset('PURCHASE', id, manager);
+        },
         applyChanges: async (manager): Promise<ApplyChangesResult> => {
           await manager.update(PurchaseInvoice, id, {
             supplierId: supplier.id,

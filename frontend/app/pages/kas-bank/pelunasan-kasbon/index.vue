@@ -324,9 +324,8 @@ async function submit() {
         />
 
         <UFormField label="Tanggal">
-          <UInput
+          <DateInput
             v-model="form.repaymentDate"
-            type="date"
             class="w-full"
             @update:model-value="entriDirty = true"
           />

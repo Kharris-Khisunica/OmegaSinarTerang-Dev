@@ -59,6 +59,17 @@ export class SalesInvoice {
   // (null untuk faktur TOKO). Tidak pernah ikut disimpan.
   salesOrderNumber?: string | null;
 
+  // 12 Des 2026 — potongan sisa tagihan dari dokumen lain (retur
+  // REDUCE_INVOICE yang dipotongkan ke faktur ini, Kompensasi KP), dicetak
+  // di nota sebagai "Potongan ... / Sisa Tagihan". BUKAN kolom: hanya
+  // diisi findOne(). Status sub-ledger, bukan isi faktur (pola paid_amount
+  // §2.15) — cetak ulang tetap bebas kunci cetak.
+  deductions?: {
+    kind: 'RETUR' | 'KOMPENSASI';
+    documentNumber: string;
+    amount: number;
+  }[];
+
   @Column({ name: 'salesman_id', type: 'uuid' })
   salesmanId: string;
 

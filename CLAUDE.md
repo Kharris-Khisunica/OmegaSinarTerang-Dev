@@ -27,9 +27,9 @@ ditunda. Apa pun yang hanya **membaca** data yang sudah tersimpan, boleh.
 
 | Ditunda ke pasca-MVP | Bekas hari | Tenggat sebenarnya |
 |---|---|---|
-| Tutup bulan + closing + buka kembali (§2.15) | 23A | sebelum 1 Okt (tutup bulan September) |
+| Tutup bulan + closing + buka kembali (§2.15) | 23A | sebelum 1 Nov (tutup bulan Oktober) |
 | ~~Laporan penjualan, piutang, hutang~~ **un-postponed 03 Sep 2026, dikerjakan Hari 30** — belum dikonfirmasi ke klien, `PROGRESS.md` §1 | 30 | bulan pertama operasi |
-| ~~Laporan biaya operasional~~ **un-postponed 05 Sep 2026, dikerjakan Hari 32A** — belum dikonfirmasi ke klien, `PROGRESS.md` §1/§3 | 32A (bekas 31) | bulan pertama operasi (sudah berjalan, cut-over lewat 1 Sep) |
+| ~~Laporan biaya operasional~~ **un-postponed 05 Sep 2026, dikerjakan Hari 32A** — belum dikonfirmasi ke klien, `PROGRESS.md` §1/§3 | 32A (bekas 31) | bulan pertama operasi (cut-over 1 Okt) |
 | Layar Jurnal Manual (mesinnya tetap dibangun) | 12 | tidak mendesak |
 
 **Yang tetap dibangun dan tidak boleh ikut ditunda:** seluruh posting jurnal · 5 invarian ·
@@ -48,7 +48,8 @@ nanti berarti menyentuh semua modul lagi.
 ## 1. Identitas Proyek
 
 Website operasional FMCG B2B grosir. Solo developer, **37 hari + 2 hari sisipan**
-(27 Jul – 30 Agu 2026), cut-over **1 September 2026 tanpa periode paralel**.
+(27 Jul – 30 Agu 2026), cut-over **1 Oktober 2026 tanpa periode paralel**
+*(rencana awal 1 September; diperbarui 6 Nov 2026 atas keputusan user)*.
 
 Hari 7–9 adalah **rework** hasil revisi klien 28–29 Juli; seluruh hari sesudahnya bergeser +3
 dari plan v2. Margin jadwal sekarang **nol** — buffer dan daftar potong sudah habis terpakai.
@@ -123,6 +124,7 @@ transaksi. Cabang kedua = proyek terpisah berskala minggu, bukan setelan.
    | Retur Pembelian | `RB` | plan |
    | Pembayaran | `PAY` | plan |
    | Jurnal Manual | `JE` | plan |
+   | Kompensasi Hutang-Piutang | `KP` | 12 Des 2026 (§3 "Lain-lain") |
 
    **Nomor tidak boleh hilang.** Karena counter berupa tabel di dalam transaction
    pemanggil, rollback ikut mengembalikan nomor — tidak ada lubang dari transaksi gagal.
@@ -170,7 +172,7 @@ transaksi. Cabang kedua = proyek terpisah berskala minggu, bukan setelan.
 14. **Uang** disimpan `NUMERIC(16,2)`, **harga pokok** `NUMERIC(16,4)`,
     **qty** `NUMERIC(16,4)` dalam base unit. Dilarang `float`.
 15. **Tutup bulan — ⏸ PASCA-MVP (ditunda 29 Juli).** Bulan pertama yang perlu ditutup adalah
-    September, sekitar 1 Oktober — sebulan setelah serah terima. Aturan di bawah tetap
+    Oktober, sekitar 1 November — sebulan setelah cut-over. Aturan di bawah tetap
     mengikat saat dikerjakan nanti; jangan dirancang ulang dari nol.
 
     Ditutup oleh **MASTER**.
@@ -205,7 +207,8 @@ transaksi. Cabang kedua = proyek terpisah berskala minggu, bukan setelan.
     tercatat di `audit_logs`, dan bulan yang pernah dibuka diberi penanda permanen di
     daftar periode. Layar wajib memperingatkan bahwa laporan yang sudah diserahkan bisa berubah.
 
-16. **Kunci cetak.** Berlaku untuk **7 dokumen**: `JL`, `B1`, `GD`, `SJ`, `RJ`, `RB`, `PAY`.
+16. **Kunci cetak.** Berlaku untuk **8 dokumen**: `JL`, `B1`, `GD`, `SJ`, `RJ`, `RB`, `PAY`,
+    `KP` *(Kompensasi, ditambah 12 Des 2026)*.
     **Sales Order (`SO`) tidak ikut** — keputusan 29 Juli. SO bukan dokumen yang mengikat
     uang atau stok.
 
@@ -264,6 +267,12 @@ transaksi. Cabang kedua = proyek terpisah berskala minggu, bukan setelan.
       revise`. Faktur asal (RJ) / supplier (RB) **tidak bisa diganti** — jalan keluarnya
       VOID + retur baru. RJ yang barang Bad Stock-nya sudah keluar (diretur ke supplier/
       dipindah) tidak bisa direvisi maupun di-VOID. VOID retur: pola dua gerbang Faktur.
+    - **Batch Pembayaran (`PAY`)** memakai mesin yang sama sejak 9 Des 2026 *(keputusan
+      user, belum dikonfirmasi ulang ke klien)*: `PATCH /payments/:id/revise`. Tanggal,
+      catatan, baris faktur, metode, dan tanda lunas boleh diganti; **arah (Penerimaan/
+      Pengeluaran) tidak** — jalan keluarnya VOID + entri baru. `CASH_OUTFLOW` dievaluasi
+      ulang atas nominal baru. Baris `payments`/`payment_methods` lama ditulis ulang dalam
+      satu event revisi, tanda selisih (§2.18) dihitung ulang dari baris baru.
     - `stock_cost_lots.movement_id` (migration `AddMovementIdToStockCostLots`) mengunci
       satu lot ke movement `recordIn()` PERSIS yang membentuknya — **wajib**, supaya lot
       dari posting LAMA (sudah dibalik revisi sebelumnya) tidak pernah salah terbaca
@@ -274,6 +283,9 @@ transaksi. Cabang kedua = proyek terpisah berskala minggu, bukan setelan.
     × angka konversi ke satuan baris. **Lot bonus berharga nol wajib dilewati** — kalau tidak,
     batasnya jadi nol dan kontrol ini berhenti bekerja tanpa error apa pun. Dibandingkan terhadap **harga bersih setelah diskon**, bukan harga kotor.
     Nilai batasnya **tidak ditampilkan** ke operator — hanya menghadang saat dilanggar.
+    *(12 Des 2026, feedback testing #7: Master Produk menampilkan kolom Harga Pokok — nilai
+    yang sama, per satuan terbesar — **hanya untuk MASTER/SUPERVISOR**; `GET /products
+    ?includeCost=true` diabaikan backend untuk OPERATOR.)*
     Produk yang belum pernah dibeli (belum ada lot) → tidak ada batas, jangan error.
     Jenis aksi `SELL_BELOW_COST`, **satu permintaan per faktur** yang memuat semua baris
     yang melanggar — bukan satu permintaan per baris.
@@ -343,10 +355,11 @@ transaksi. Cabang kedua = proyek terpisah berskala minggu, bukan setelan.
   - **Operator tidak pernah melihat field ini.** Modal tambah pelanggan dari form penjualan
     menyimpan NULL. §5 tetap utuh: operator tidak butuh akses COA.
   - **MASTER** memilihnya dari dropdown **tersaring hanya akun bertipe piutang yang aktif**.
-  - **Enam tempat** menyentuh akun piutang: faktur penjualan, alokasi pembayaran,
+  - **Tujuh tempat** menyentuh akun piutang: faktur penjualan, alokasi pembayaran,
     retur penjualan, pembalikan VOID, saldo awal piutang, **revisi faktur penjualan**
     (paket R6, §2.16a — akun piutang ikut berpindah kalau `customerId` diganti saat
-    revisi). Keenamnya **wajib** membaca `customer.ar_account_id ?? default` lewat
+    revisi), **Kompensasi Hutang-Piutang** (`KP`, 12 Des 2026). Ketujuhnya **wajib**
+    membaca `customer.ar_account_id ?? default` lewat
     **satu fungsi bersama**. Satu saja yang menuliskan akun default secara langsung →
     saldo pelanggan bocor tanpa error apa pun.
   - **Dikunci selama saldo pelanggan belum nol.**
@@ -376,6 +389,11 @@ transaksi. Cabang kedua = proyek terpisah berskala minggu, bukan setelan.
   - Edit faktur (`PATCH /sales-invoices/:id`) **menolak** mengubah `salesmanId` kalau
     faktur itu punya `salesOrderId` — jalan keluarnya VOID + faktur baru atau revisi penuh
     (`reviseInvoice()`, yang mengevaluasi ulang salesman dari SO apa adanya).
+  - **Revisi 12 Des 2026** *(feedback testing 10 Des #1, keputusan user, belum dikonfirmasi
+    ulang ke klien)*: salesman di SO **opsional** (`sales_orders.salesman_id` nullable,
+    migration `1785080602990`). SO **yang punya** salesman → aturan terkunci di atas tetap.
+    SO **tanpa** salesman → salesman faktur PENGIRIMAN diisi manual seperti TOKO (wajib),
+    dan boleh diedit lewat `PATCH /sales-invoices/:id`.
 
 **Gudang**
 - `warehouse_type`: `STORE` · `TITIPAN_PELANGGAN` · `BAD_STOCK`.
@@ -387,6 +405,17 @@ transaksi. Cabang kedua = proyek terpisah berskala minggu, bukan setelan.
   Validasi: qty kumulatif ≤ qty yang sudah dibeli pelanggan tsb.
   Wajib ada **laporan barang titipan per pelanggan**, dan daftar titipan wajib muncul di
   proses stok opname sebagai penjelasan selisih fisik.
+- **Saldo awal titipan** *(feedback testing 10 Des #11, 12 Des 2026, keputusan user — belum
+  dikonfirmasi ulang ke klien)*: barang yang sudah dibeli & dibayar **sebelum** saldo awal
+  tapi masih disimpan di toko → sheet `Titipan` di impor Saldo Awal (pelanggan, produk, qty).
+  Satu mutasi `GD` per pelanggan, `warehouse_mutations.is_opening_balance = true`,
+  `sales_invoice_id` NULL (CHECK di DB), bertanggal `opening_balance_date`, **tanpa** stok/
+  lot/jurnal — barang ini **tidak boleh** ikut sheet `Stok`. Laporan Titipan menampilkannya
+  dengan No. Faktur "Saldo Awal". Mutasi gudang tidak punya VOID di layar: salah input
+  dibatalkan lewat `batal-titipan <nomor GD>` di `scripts/void-opening-balance.ts`
+  (status → VOIDED + alasan, jejak `audit_logs`). Titipan **BS** (barang rusak milik pelanggan
+  untuk ditukar, nilainya dipotong dari tagihan) **bukan** di sini — diproses sebagai Retur
+  Penjualan Tanpa Faktur (§3 "Lain-lain").
 - Mutasi ke `STORE` / `BAD_STOCK` → 2 baris `stock_movements` type `transfer`,
   lot ikut pindah dengan `unit_cost` sama, **tanpa jurnal**.
 - **Lokasi tidak dipilih per baris** — selalu `STORE` secara default. Kolom lokasi di sistem
@@ -443,7 +472,17 @@ transaksi. Cabang kedua = proyek terpisah berskala minggu, bukan setelan.
 
 **Bad stock**
 - Isinya berasal dari: **barang rusak** dan **retur pelanggan** (retur pelanggan
-  **selalu** masuk BS, tidak pernah kembali langsung ke stok jual).
+  masuk BS, tidak pernah kembali langsung ke stok jual — **kecuali** retur bertujuan
+  `STORE`, lihat di bawah).
+- **Pengecualian 12 Des 2026** *(feedback testing 10 Des #4, opsi A, keputusan user — belum
+  dikonfirmasi ulang ke klien)*: `sales_returns.destination` = `BAD_STOCK` (default) |
+  `STORE`. `STORE` **hanya** untuk barang yang **ditolak pelanggan saat pengiriman** dan
+  dibawa balik dalam keadaan baik (diantar 100, diterima 70 → retur 30). Jurnal sama persis
+  (§4 Retur Penjualan); bedanya hanya gudang lot masuk. RJ ber-`STORE` yang barangnya sudah
+  terjual tidak bisa direvisi/VOID (`assertLotsUnconsumed`, batas sama).
+- **Saldo awal Bad Stock** *(feedback testing 10 Des #15, 12 Des 2026)*: sheet `Stok BS` di
+  template impor Saldo Awal, lot masuk gudang `BAD_STOCK` dengan `supplier_id` dari kolom
+  Kode Supplier Asal (opsional — tanpa supplier, lot tidak muncul di Retur Pembelian).
 - **Tidak dijual lagi ke pelanggan.** Nilai harga pokoknya tetap penuh, tidak diturunkan.
 - **Bisa diretur ke supplier** (§4). Retur pembelian **selalu** mengambil dari BS.
 - **`stock_cost_lots.supplier_id`** ADA (nullable) — melacak supplier asal.
@@ -467,9 +506,16 @@ Detail penuh & jejak tanya-jawab di `docs/PERTANYAAN_KLIEN_BIAYA_OPERASIONAL*.md
   hari ini (§2.1) seperti dokumen lain — **ini pengecualian eksplisit** terhadap kebiasaan
   "koreksi selalu VOID sejak baris pertama" yang berlaku di modul lain, disetujui klien
   karena sifat dokumennya baru "mengeras" setelah dicek, bukan setelah disimpan.
+  Edit tersedia per baris (`PATCH /operational-expenses/lines/:lineId`) **dan per bukti**
+  (`PATCH /operational-expenses/:id`, 9 Des 2026): tanggal (bulan yang sama, tanggal tujuan
+  belum punya bukti), akun kas, ubah baris, tambah baris — satu transaction. **Menghapus
+  baris tetap lewat VOID** (Operator wajib persetujuan, §2.13); semua baris aktif wajib
+  ikut dikirim. Sisa kasbon pekerja tidak boleh jadi minus karena edit.
 - **Backdate 7 hari**, khusus modul ini (dan Pindah Buku Kas) — bukan 2 hari seperti modul
   lain (§2.9). Alasan: pola nyata klien, bukti akhir pekan sering baru diketik Senin/Selasa.
-  Modul yang menyentuh FIFO/stok TIDAK ikut dilonggarkan.
+  Modul yang menyentuh FIFO/stok TIDAK ikut dilonggarkan. Angka 7 ini **batas minimum**:
+  kalau MASTER menaikkan `settings.backdate_max_days` di atas 7 (mis. sementara saat
+  migrasi transaksi lama), modul ini ikut longgar *(9 Des 2026)*.
 - **Tidak ikut kunci cetak §2.16** (kode dokumen `KK`, sama seperti keputusan Hari 17) dan
   **tidak ikut Laporan Kontinuitas Nomor Dokumen** — cetak ulang bebas untuk arsip, urutan
   nomor terjamin lewat `DocumentCounterService` seperti biasa tanpa perlu laporan terpisah.
@@ -509,13 +555,41 @@ Detail penuh & jejak tanya-jawab di `docs/PERTANYAAN_KLIEN_BIAYA_OPERASIONAL*.md
   **tidak ikut** rekap ini — itu bukan biaya, dilihat dari buku besar akunnya sendiri.
 
 **Saldo Awal**
-- **Bertanggal 1 September 2026.** Diinput di **Hari 36** (29 Agustus), memakai buffer.
-- Karena tanggalnya di depan tanggal input, alur saldo awal adalah **satu-satunya
-  pengecualian** terhadap validator tanggal (§2.9) — kecualikan secara eksplisit, jangan
-  dengan melonggarkan validatornya untuk semua modul.
-- Angka final baru ada setelah klien berhenti memakai sistem lama 31 Agustus. Yang diinput
-  Hari 36 adalah angka per tanggal potong; selisih 29–31 Agustus disesuaikan sebelum
-  operasi pertama.
+- **Bertanggal `settings.opening_balance_date`** (diubah MASTER lewat `PATCH /settings/:key`,
+  bukan migration). *Keputusan 08 Des 2026: program mulai 1 Desember 2026 lewat migrasi
+  transaksi lama dari 1 Des → saldo awal bertanggal **30 November 2026**.* (Keputusan
+  "tanggal input" siang harinya dicabut sore itu juga — saldo awal wajib bertanggal sebelum
+  transaksi pertama yang dimigrasikan.)
+- Karena tanggalnya bisa di luar jendela backdate, alur saldo awal adalah **satu-satunya
+  pengecualian** terhadap validator tanggal (§2.9) — `assertOpeningBalanceDate()`, tanggal
+  wajib persis sama dengan setting. Kecualikan secara eksplisit, jangan dengan melonggarkan
+  validatornya untuk semua modul.
+- **Satu produk boleh beberapa baris** (satu baris = satu lot, mis. sisa pembelian lama
+  @205.000 + pembelian terbaru @203.000). Lot bertanggal sama diurutkan `stock_cost_lots.seq`
+  (urutan dibuat = urutan baris Excel): baris atas dijual dulu (FIFO §2.7), batas jual-rugi
+  (§2.17) memakai baris paling bawah.
+- **Jurnal Persediaan saldo awal = nilai rupiah persis** (qty × harga yang diketik,
+  `lineValue`), pola sama Faktur Pembelian — bukan `qtyBaseUnit × unit_cost` yang membawa
+  sisa pembulatan 4 desimal. Lot tetap menyimpan `unit_cost` 4 desimal, jadi `GET
+  /opening-balance/verify` boleh menunjukkan selisih sebatas `roundingTolerance`.
+- Input saldo awal yang salah dibatalkan lewat `backend/src/scripts/void-opening-balance.ts`
+  (jurnal pembalik bertanggal hari ini + `reverseIn`, tanpa hard-delete).
+- **Koreksi satu barang** lewat perintah `koreksi` di script yang sama *(keputusan user
+  09 Des 2026)*: lot saldo awal barang itu dibalik lalu dibentuk ulang (mis. dipecah per
+  harga), satu jurnal Persediaan K lama / D baru / Modal selisih. **Pembalikan DAN lot baru
+  bertanggal `opening_balance_date`, bukan hari ini** — pengecualian tertulis kedua
+  terhadap §2.2 (pola sama revisi K2), karena ini koreksi saldo awal itu sendiri. Hanya
+  bisa kalau lot lama belum terpakai dan total qty tidak berubah.
+- **Pelunasan piutang saldo awal** (tidak punya faktur, jadi tidak bisa lewat layar
+  Penerimaan Kas) lewat perintah `lunasi-piutang` di script yang sama *(keputusan user
+  09 Des 2026, sementara — semua piutang saldo awal lunas 1 Des)*: satu jurnal per pelanggan,
+  Kas (D) / Piutang pelanggan (K) ber-`customer_id`, `source_type = OPENING_AR_PAYMENT`,
+  tanpa nomor `PAY`/kwitansi. Tanggalnya **tidak** dikecualikan — divalidasi
+  `PeriodLockValidator` biasa. Salah input dibalik lewat `batal-lunasi` (bertanggal hari ini,
+  §2.2). Saldo awal yang piutangnya sudah dilunasi tidak bisa di-`void`.
+- Angka final baru ada setelah klien berhenti memakai sistem lama 30 September. Yang diinput
+  lebih awal adalah angka per tanggal potong; selisih sampai 30 September disesuaikan
+  sebelum operasi pertama.
 - Saldo awal stok, piutang, dan hutang **satu alur**: lot pembuka dan jurnal pembuka lahir
   dari angka yang sama, lewat `StockRecorder` dan `JournalPoster` yang sama dengan transaksi
   biasa. Tidak ada jalur khusus yang menulis langsung ke tabel.
@@ -534,6 +608,27 @@ Detail penuh & jejak tanya-jawab di `docs/PERTANYAAN_KLIEN_BIAYA_OPERASIONAL*.md
 **Lain-lain**
 - **Retur penjualan wajib menunjuk faktur asal.** Harga pokoknya wajib dari
   `sales_invoice_lines.unit_cost_fifo`, bukan harga baru.
+  - **Pengecualian sementara 12 Des 2026** *(feedback testing 10 Des #15, keputusan user,
+    belum dikonfirmasi ulang ke klien)*: retur **tanpa faktur** (`sales_returns.source_kind
+    = PRE_OPENING`) untuk barang BS yang terjual **sebelum saldo awal**. Harga pokok =
+    `getLatestCostBasis()` (§2.8/§2.17), barang selalu masuk BAD_STOCK, PPN 0, tidak bisa
+    direvisi (VOID + baru). Digerbangi `settings.allow_pre_opening_sales_return` — MASTER
+    mematikannya begitu stok lama habis; sesudah itu aturan "wajib faktur asal" berlaku penuh.
+  - **Dipotongkan ke faktur** *(12 Des 2026, feedback testing 10 Des)*: retur `REDUCE_INVOICE`
+    boleh mengurangi sisa tagihan **faktur lain milik pelanggan yang sama**
+    (`sales_returns.applied_invoice_id`, NULL = faktur asal) — faktur tgl 5 dipotong retur
+    barang faktur tgl 4. Jurnal tidak berubah; nota faktur mencetak `POTONGAN RETUR … /
+    SISA TAGIHAN` (status sub-ledger, bebas kunci cetak). Faktur yang sudah dipotong retur
+    lain atau dikompensasi tidak bisa di-VOID/direvisi sebelum dokumen itu di-VOID
+    (`invoice-offset-guard.ts`).
+- **Kompensasi Hutang-Piutang (`KP`)** *(12 Des 2026, feedback testing 10 Des #5, keputusan
+  user, belum dikonfirmasi ulang ke klien)*: barter — toko membeli 100 jt dari Bapak A, Bapak A
+  membeli 70 jt → 70 jt dikompensasi, sisa 30 jt dibayar lewat Pengeluaran Kas. Jual-beli tetap
+  lewat Faktur Pembelian & Faktur Penjualan biasa; KP hanya menyaling-hapuskan uang:
+  Hutang Usaha (D) / Piutang pelanggan (K, `customer_id`). Pihak dipilih dua kali (master
+  pelanggan & supplier terpisah). Σ faktur penjualan = Σ faktur pembelian, masing-masing ≤
+  sisa tagihan. Sisa faktur dihitung satu tempat (`PaymentsService.getAlreadyReducedCents`).
+  Ikut kunci cetak & Laporan Kontinuitas; tanpa revisi (VOID + baru, VOID_DOCUMENT untuk Operator).
 - ~~`GET /suppliers` untuk `OPERATOR` ter-mask~~ — **dicabut 17 Okt 2026** (Hari 44): supplier
   hanya punya nama, tidak ada lagi yang disensor.
 - **Sales Order tanpa harga** *(revisi 17 Okt 2026, Hari 44)*: layar SO tidak lagi menampilkan
@@ -566,6 +661,12 @@ total_diskon   = Σ diskon_baris + diskon_faktur
 ppn            = company_is_pkp ? (subtotal − diskon_faktur) × tax_rate : 0
 total_amount   = subtotal − diskon_faktur + ppn        ← EKSAK, tidak dibulatkan
 ```
+
+> **Status diskon (9 Des 2026):** diskon **baris** dan diskon faktur **persen** tetap DI-DROP
+> (paket R5/FP3, DTO menolak ≠ 0). Diskon faktur **rupiah** dihidupkan lagi *(keputusan user,
+> belum dikonfirmasi ulang ke klien)* untuk potongan harga tanpa barang kembali; akun
+> `04.110.00003 Diskon Penjualan` aktif lagi (migration `1785080602989`). Batas jual-rugi
+> (§2.17) memperhitungkan diskon faktur secara pro-rata nilai baris.
 
 > Syarat PPN keluaran **hanya** `company_is_pkp`. Status PKP pelanggan **tidak** menentukan
 > apakah PPN dipungut — hanya menentukan apakah pelanggan bisa mengkreditkannya.
@@ -666,7 +767,8 @@ Persediaan       (D) HPP asli (unit_cost_fifo faktur asal)
     HPP              (K) HPP asli
 ```
 
-Barang masuk ke gudang **BAD_STOCK**, selalu.
+Barang masuk ke gudang **BAD_STOCK** — kecuali retur bertujuan `STORE` (barang ditolak saat
+pengiriman, §3 "Bad stock", 12 Des 2026), yang masuk gudang STORE. Jurnalnya sama.
 
 ### Selisih Pembayaran
 
@@ -722,6 +824,12 @@ Selisih Persediaan (Stok Opname)`, bertanggal hari posting. VOID (MASTER) membal
 
 ‡ **Jurnal** (`GET /journal-entries`, layar Akuntansi > Jurnal) MASTER+SUPERVISOR,
 OPERATOR 403 (`need_fixing.md` #17, 6 Okt 2026).
+
+§ **Neraca** (`GET /reports/balance-sheet?asOf=`, Laporan > Neraca) MASTER+SUPERVISOR,
+OPERATOR 403 — pengecualian kedua di baris Laporan, pola sama Jurnal *(feedback testing
+10 Des #10, 12 Des 2026, belum dikonfirmasi ulang ke klien)*. Murni membaca jurnal (§0), tidak
+menunggu tutup bulan: saldo INCOME/EXPENSE kumulatif yang belum di-closing tampil sebagai satu
+baris "Laba (Rugi) Belum Ditutup" di Ekuitas. Bentuk closing §2.15 tetap PR terbuka.
 
 **Manajemen user & reset password** (layar Pengaturan > Pengguna, `/users`) MASTER saja
 (`need_fixing.md` #24).

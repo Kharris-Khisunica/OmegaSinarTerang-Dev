@@ -494,8 +494,10 @@ function buildPayload(): Record<string, unknown> {
 
 const submitting = ref(false)
 const bannerError = ref('')
-const result = ref<CreateResult | null>(null)
-const resultOpen = ref(false)
+// Feedback testing 10 Des 2026 #14: pop-up "Faktur Tersimpan" dihapus —
+// diganti notifikasi singkat (dengan tombol Lihat Detail) supaya operator
+// bisa langsung lanjut ke faktur berikutnya tanpa menutup dialog.
+const toast = useToast()
 
 // R6 §3: pesan gagal yang bisa ditindaklanjuti -- backend sudah menulis
 // pesan yang MENYEBUT jalan keluarnya secara eksplisit
@@ -529,10 +531,22 @@ async function submit() {
       await navigateTo(`/pembelian/faktur/${editingInvoiceId.value}`)
       return
     }
-    result.value = await api.post<CreateResult>('/purchase-invoices', buildPayload())
+    const created = await api.post<CreateResult>('/purchase-invoices', buildPayload())
     documentModalRef.value?.clearDraft()
     entriOpen.value = false
-    resultOpen.value = true
+    toast.add({
+      title: `Faktur ${created.purchaseInvoice.invoiceNumber} tersimpan`,
+      description: `Total ${rupiah(Number(created.purchaseInvoice.totalAmount))}`,
+      color: 'success',
+      icon: 'i-lucide-check-circle-2',
+      actions: [{
+        label: 'Lihat Detail',
+        icon: 'i-lucide-eye',
+        color: 'neutral',
+        variant: 'subtle',
+        onClick: () => { navigateTo(`/pembelian/faktur/${created.purchaseInvoice.id}`) }
+      }]
+    })
     table.value?.reload()
     if (route.path !== '/pembelian/faktur') router.replace('/pembelian/faktur')
   } catch (err2) {
@@ -544,12 +558,6 @@ async function submit() {
   } finally {
     submitting.value = false
   }
-}
-
-function productLabel(id: string | undefined): string {
-  if (!id) return ''
-  const p = productMap.value.get(id)
-  return p ? `${p.displayName} (${p.code})` : id
 }
 
 function todayIso(): string {
@@ -590,6 +598,7 @@ onMounted(async () => {
       :columns="columns"
       :filters="filters"
       :on-row-click="onRowClick"
+      :on-row-dblclick="goToDetailSelected"
       selectable
       dense
       zebra
@@ -808,9 +817,8 @@ onMounted(async () => {
             required
             hint="Dasar urutan FIFO — bukan tanggal faktur."
           >
-            <UInput
+            <DateInput
               v-model="receiptDate"
-              type="date"
               class="w-full"
             />
           </UFormField>
@@ -819,9 +827,8 @@ onMounted(async () => {
             required
             hint="Dasar hitung jatuh tempo & tarif PPN."
           >
-            <UInput
+            <DateInput
               v-model="supplierInvoiceDate"
-              type="date"
               class="w-full"
               @change="fetchTaxRate"
             />
@@ -900,6 +907,7 @@ onMounted(async () => {
             :rows="lines as unknown as Record<string, unknown>[]"
             :columns="lineColumns as Column<Record<string, unknown>>[]"
             :on-row-click="onLineRowClick"
+            :on-row-dblclick="openLineEditSelected"
             selectable
             dense
             zebra
@@ -1032,57 +1040,5 @@ onMounted(async () => {
         />
       </template>
     </LineModal>
-
-    <!-- Ringkasan hasil setelah submit sukses -->
-    <UModal
-      v-model:open="resultOpen"
-      title="Faktur Tersimpan"
-    >
-      <template #body>
-        <div
-          v-if="result"
-          class="flex flex-col gap-4"
-        >
-          <UAlert
-            color="success"
-            variant="subtle"
-            icon="i-lucide-check-circle-2"
-            :title="`Faktur ${result.purchaseInvoice.invoiceNumber} tersimpan`"
-            :description="`Total ${rupiah(Number(result.purchaseInvoice.totalAmount))}`"
-          />
-          <DataTable
-            :rows="result.lines as unknown as Record<string, unknown>[]"
-            :columns="[
-              { key: 'productId', label: 'Produk', format: (v: unknown) => productLabel(v as string) },
-              { key: 'qtyInput', label: 'Qty', format: (v: unknown) => qtyFmt(Number(v)) },
-              { key: 'unitCostResult', label: 'Harga Pokok / Satuan Dasar', align: 'right', format: (v: unknown) => rupiah(Number(v), { bare: true }) }
-            ]"
-            dense
-            zebra
-            :searchable="false"
-          />
-        </div>
-      </template>
-      <template #footer>
-        <div class="flex items-center gap-2 w-full justify-end">
-          <UButton
-            v-if="result"
-            :to="`/pembelian/faktur/${result.purchaseInvoice.id}`"
-            icon="i-lucide-eye"
-            color="neutral"
-            variant="subtle"
-          >
-            Lihat Detail
-          </UButton>
-          <UButton
-            color="neutral"
-            variant="ghost"
-            @click="resultOpen = false"
-          >
-            Keluar
-          </UButton>
-        </div>
-      </template>
-    </UModal>
   </div>
 </template>

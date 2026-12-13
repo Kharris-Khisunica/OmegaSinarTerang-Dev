@@ -1,8 +1,10 @@
 <script setup lang="ts">
 definePageMeta({ title: 'Produk' })
 
-const columns = useProductColumns()
 const schema = useProductSchema()
+
+// Harga pokok hanya untuk MASTER/SUPERVISOR (feedback 10 Des #7).
+const { columns, staticQuery } = useProductListConfig()
 </script>
 
 <template>
@@ -14,6 +16,7 @@ const schema = useProductSchema()
       endpoint="/products"
       list-to="/master-data/products"
       :columns="columns"
+      :static-query="staticQuery"
       :schema="schema"
       :transform-in="productTransformIn"
       :transform-out="productTransformOut"

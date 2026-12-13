@@ -1,3 +1,7 @@
+import {
+  REVERSAL_SOURCE_TYPES,
+  type ReversalSourceType,
+} from './reversal-source-types';
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource, EntityManager, In } from 'typeorm';
@@ -60,12 +64,12 @@ interface ReverseOpts {
  *   REVISION_REVERSAL  — revisi-di-tempat (paket R6)
  *   OPENING_CORRECTION — koreksi/tukar saldo awal (scripts/void-opening-balance.ts)
  */
-export const REVERSAL_SOURCE_TYPES = [
-  'VOID_REVERSAL',
-  'REVISION_REVERSAL',
-  'OPENING_CORRECTION',
-] as const;
-export type ReversalSourceType = (typeof REVERSAL_SOURCE_TYPES)[number];
+// Didefinisikan di reversal-source-types.ts (tanpa dependensi) supaya bisa
+// di-import ProductsService tanpa circular import dengan service ini.
+export {
+  REVERSAL_SOURCE_TYPES,
+  type ReversalSourceType,
+} from './reversal-source-types';
 
 /**
  * Satu-satunya jalur resmi menulis stok (CLAUDE.md §2.5) — jantung

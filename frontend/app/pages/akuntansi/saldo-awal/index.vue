@@ -57,6 +57,10 @@ interface ImportedStockLine extends Record<string, unknown> {
   unitCostInput: number
   unitCost: number
   lineValue: number
+  // Feedback testing 10 Des 2026 #15: sheet "Stok BS" -> BAD_STOCK.
+  warehouseType: 'STORE' | 'BAD_STOCK'
+  supplierId: string | null
+  supplierLabel: string | null
 }
 interface ImportedPartyLine extends Record<string, unknown> {
   row: number
@@ -64,6 +68,18 @@ interface ImportedPartyLine extends Record<string, unknown> {
   partyLabel: string
   amount: number
   description?: string
+}
+// Feedback testing 10 Des 2026 #11: barang titipan "gudang kedua" yang sudah
+// dibeli sebelum saldo awal — tanpa nilai, tanpa stok/jurnal.
+interface ImportedTitipanLine extends Record<string, unknown> {
+  row: number
+  customerId: string
+  customerLabel: string
+  productId: string
+  productLabel: string
+  qty: number
+  unitName: string
+  qtyBaseUnit: number
 }
 interface ImportError extends Record<string, unknown> {
   sheet: string
@@ -74,6 +90,7 @@ interface ImportResult {
   stockLines: ImportedStockLine[]
   receivableLines: ImportedPartyLine[]
   payableLines: ImportedPartyLine[]
+  titipanLines: ImportedTitipanLine[]
   errors: ImportError[]
 }
 interface WarehouseOption { id: string, warehouseType: string, isDefault: boolean }
@@ -117,11 +134,15 @@ async function onFileChosen(event: Event) {
   }
 }
 
+const storeLines = computed(() => preview.value?.stockLines.filter(l => l.warehouseType !== 'BAD_STOCK') ?? [])
+const badStockLines = computed(() => preview.value?.stockLines.filter(l => l.warehouseType === 'BAD_STOCK') ?? [])
+
 const previewTotals = computed(() => {
   const p = preview.value
   if (!p) return null
   return {
-    stock: p.stockLines.reduce((s, l) => s + l.lineValue, 0),
+    stock: storeLines.value.reduce((s, l) => s + l.lineValue, 0),
+    badStock: badStockLines.value.reduce((s, l) => s + l.lineValue, 0),
     receivable: p.receivableLines.reduce((s, l) => s + l.amount, 0),
     payable: p.payableLines.reduce((s, l) => s + l.amount, 0)
   }
@@ -134,17 +155,28 @@ async function postImport() {
   posting.value = true
   importError.value = ''
   try {
-    let warehouseId: string | null = null
+    const warehouseIdByType: Record<string, string> = {}
     if (p.stockLines.length > 0) {
       const res = await api.get<{ data: WarehouseOption[] }>('/warehouses', { limit: 100 })
-      warehouseId = (res.data.find(w => w.warehouseType === 'STORE' && w.isDefault)
-        ?? res.data.find(w => w.warehouseType === 'STORE'))?.id ?? null
-      if (!warehouseId) throw new Error('Gudang STORE default belum ditemukan.')
+      for (const type of new Set(p.stockLines.map(l => l.warehouseType))) {
+        const id = (res.data.find(w => w.warehouseType === type && w.isDefault)
+          ?? res.data.find(w => w.warehouseType === type))?.id
+        if (!id) throw new Error(`Gudang ${type === 'BAD_STOCK' ? 'Bad Stock' : 'STORE'} default belum ditemukan.`)
+        warehouseIdByType[type] = id
+      }
     }
     await api.post('/opening-balance', {
-      stockLines: p.stockLines.map(l => ({ productId: l.productId, warehouseId, qtyBaseUnit: l.qtyBaseUnit, unitCost: l.unitCost, lineValue: l.lineValue })),
+      stockLines: p.stockLines.map(l => ({
+        productId: l.productId,
+        warehouseId: warehouseIdByType[l.warehouseType],
+        qtyBaseUnit: l.qtyBaseUnit,
+        unitCost: l.unitCost,
+        lineValue: l.lineValue,
+        supplierId: l.supplierId ?? undefined
+      })),
       receivableLines: p.receivableLines.map(l => ({ customerId: l.partyId, amount: l.amount, description: l.description })),
-      payableLines: p.payableLines.map(l => ({ supplierId: l.partyId, amount: l.amount, description: l.description }))
+      payableLines: p.payableLines.map(l => ({ supplierId: l.partyId, amount: l.amount, description: l.description })),
+      titipanLines: (p.titipanLines ?? []).map(l => ({ customerId: l.customerId, productId: l.productId, qtyBaseUnit: l.qtyBaseUnit }))
     })
     toast.add({ title: 'Saldo awal dari Excel terposting', color: 'success' })
     preview.value = null
@@ -163,11 +195,21 @@ const stockColumns: Column<ImportedStockLine>[] = [
   { key: 'unitCostInput', label: 'Harga Pokok / Satuan', align: 'right', format: v => formatRupiah(v as number, { bare: true }) },
   { key: 'qtyBaseUnit', label: 'Nilai', align: 'right', format: (_v, r) => formatRupiah(r.lineValue, { bare: true }) }
 ]
+const badStockColumns: Column<ImportedStockLine>[] = [
+  ...stockColumns,
+  { key: 'supplierLabel', label: 'Supplier Asal', format: v => (v as string | null) ?? '— (tidak bisa diretur ke supplier)' }
+]
 const partyColumns: Column<ImportedPartyLine>[] = [
   { key: 'row', label: 'Baris', width: '60px' },
   { key: 'partyLabel', label: 'Pihak' },
   { key: 'amount', label: 'Nominal', align: 'right', format: v => formatRupiah(v as number, { bare: true }) },
   { key: 'description', label: 'Keterangan', format: v => (v as string | undefined) ?? '' }
+]
+const titipanColumns: Column<ImportedTitipanLine>[] = [
+  { key: 'row', label: 'Baris', width: '60px' },
+  { key: 'customerLabel', label: 'Pelanggan' },
+  { key: 'productLabel', label: 'Produk' },
+  { key: 'qty', label: 'Qty', align: 'right', format: (_v, r) => `${qtyFmt(r.qty)} ${r.unitName}` }
 ]
 const errorColumns: Column<ImportError>[] = [
   { key: 'sheet', label: 'Sheet', width: '100px' },
@@ -201,7 +243,7 @@ const errorColumns: Column<ImportError>[] = [
 
     <UPageCard
       title="Impor dari Excel"
-      description="Unduh template, isi sheet Stok / Piutang / Hutang, lalu unggah. File hanya dibaca sebagai pratinjau — posting terjadi setelah tombol Posting ditekan."
+      description="Unduh template, isi sheet Stok / Stok BS / Piutang / Hutang / Titipan, lalu unggah. File hanya dibaca sebagai pratinjau — posting terjadi setelah tombol Posting ditekan."
     >
       <div class="flex flex-col gap-3">
         <div class="flex items-center gap-2 flex-wrap">
@@ -255,15 +297,26 @@ const errorColumns: Column<ImportError>[] = [
           />
 
           <h3 class="text-sm font-semibold">
-            Stok ({{ preview.stockLines.length }} baris · {{ formatRupiah(previewTotals!.stock) }})
+            Stok Toko ({{ storeLines.length }} baris · {{ formatRupiah(previewTotals!.stock) }})
           </h3>
           <DataTable
-            :rows="preview.stockLines"
+            :rows="storeLines"
             :columns="stockColumns as Column<Record<string, unknown>>[]"
             dense
             zebra
             :searchable="false"
             empty-text="< Tidak ada baris stok >"
+          />
+          <h3 class="text-sm font-semibold">
+            Stok Bad Stock ({{ badStockLines.length }} baris · {{ formatRupiah(previewTotals!.badStock) }})
+          </h3>
+          <DataTable
+            :rows="badStockLines"
+            :columns="badStockColumns as Column<Record<string, unknown>>[]"
+            dense
+            zebra
+            :searchable="false"
+            empty-text="< Tidak ada baris Bad Stock >"
           />
           <h3 class="text-sm font-semibold">
             Piutang ({{ preview.receivableLines.length }} baris · {{ formatRupiah(previewTotals!.receivable) }})
@@ -286,6 +339,17 @@ const errorColumns: Column<ImportError>[] = [
             zebra
             :searchable="false"
             empty-text="< Tidak ada baris hutang >"
+          />
+          <h3 class="text-sm font-semibold">
+            Titipan Pelanggan ({{ preview.titipanLines?.length ?? 0 }} baris · tanpa nilai, bukan stok toko)
+          </h3>
+          <DataTable
+            :rows="preview.titipanLines ?? []"
+            :columns="titipanColumns as Column<Record<string, unknown>>[]"
+            dense
+            zebra
+            :searchable="false"
+            empty-text="< Tidak ada baris titipan >"
           />
 
           <div class="flex items-center gap-2">

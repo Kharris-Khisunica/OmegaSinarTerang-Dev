@@ -22,7 +22,7 @@ interface SalesOrderRow extends Record<string, unknown> {
   // Sales atas SO ini (koreksi 02 Okt 2026) -- diteruskan ke
   // Faktur Penjualan saat "Jadikan Faktur", terkunci di sana (lihat
   // penjualan/faktur/index.vue).
-  salesmanId: string
+  salesmanId: string | null
   status: 'OPEN' | 'CONVERTED' | 'CANCELLED'
   notes: string | null
   cancelReason?: string | null
@@ -105,7 +105,7 @@ function customerLabel(id: string): string {
   const c = customerMap.value.get(id)
   return c ? `${c.code} - ${c.name}` : '-'
 }
-function salesmanLabel(id: string | undefined): string {
+function salesmanLabel(id: string | null | undefined): string {
   if (!id) return '-'
   const s = salesmanMap.value.get(id)
   return s ? `${s.code} - ${s.name}` : '-'
@@ -245,7 +245,7 @@ function openEntri() {
 function openEditFromDetail(d: SalesOrderDetail) {
   editingId.value = d.id
   customerId.value = d.customerId
-  salesmanId.value = d.salesmanId
+  salesmanId.value = d.salesmanId ?? undefined
   orderDate.value = d.orderDate
   notes.value = d.notes ?? ''
   lines.value = d.lines.map(l => ({
@@ -440,7 +440,6 @@ const lineColumns: Column<LineRow & Record<string, unknown>>[] = [
 // ---- Validasi & submit ------------------------------------------------------
 function validate(): string | null {
   if (!editingId.value && !customerId.value) return 'Pilih pelanggan.'
-  if (!salesmanId.value) return 'Pilih salesman.'
   if (!orderDate.value) return 'Tanggal order wajib diisi.'
   if (lines.value.length === 0) return 'Isi minimal satu baris produk dengan qty lebih dari 0.'
   return null
@@ -460,7 +459,8 @@ function buildPayload(): Record<string, unknown> {
   // dibuat), bukan pilihan FE. salesmanId (PJ) BOLEH dikoreksi selama OPEN
   // (koreksi 02 Okt 2026) -- beda dari customerId, jadi dikirim di DUA mode.
   if (editingId.value) {
-    return { orderDate: orderDate.value, salesmanId: salesmanId.value, notes: notes.value || undefined, lines: linesPayload }
+    // salesman opsional (feedback 10 Des 2026 #1): null = kosongkan PJ.
+    return { orderDate: orderDate.value, salesmanId: salesmanId.value ?? null, notes: notes.value || undefined, lines: linesPayload }
   }
   return { customerId: customerId.value, salesmanId: salesmanId.value, orderDate: orderDate.value, notes: notes.value || undefined, lines: linesPayload }
 }
@@ -510,11 +510,12 @@ onMounted(async () => {
       :columns="columns"
       :filters="filters"
       :on-row-click="onRowClick"
+      :on-row-dblclick="openDetailSelected"
       selectable
       dense
       zebra
       search-placeholder="Cari nomor order..."
-      :default-sort="{ key: 'orderDate', dir: 'desc' }"
+      :default-sort="{ key: 'orderNumber', dir: 'desc' }"
     >
       <template #toolbar>
         <div class="flex items-center gap-1">
@@ -755,14 +756,14 @@ onMounted(async () => {
           </UFormField>
           <UFormField
             label="Salesman"
-            required
-            hint="Penanggung jawab order ini -- diteruskan ke Faktur Penjualan saat 'Jadikan Faktur'."
+            hint="Opsional. Penanggung jawab order ini -- kalau diisi, diteruskan ke Faktur Penjualan dan terkunci di sana."
           >
             <UInputMenu
               v-model="salesmanId"
               value-key="value"
               :items="salesmanOptions"
-              placeholder="Pilih salesman..."
+              placeholder="Pilih salesman (opsional)..."
+              clear
               class="w-full"
             />
           </UFormField>
@@ -770,9 +771,8 @@ onMounted(async () => {
             label="Tanggal Order"
             required
           >
-            <UInput
+            <DateInput
               v-model="orderDate"
-              type="date"
               class="w-full"
             />
           </UFormField>
@@ -825,6 +825,7 @@ onMounted(async () => {
             :rows="lines as unknown as Record<string, unknown>[]"
             :columns="lineColumns as Column<Record<string, unknown>>[]"
             :on-row-click="onLineRowClick"
+            :on-row-dblclick="openLineEditSelected"
             selectable
             dense
             zebra

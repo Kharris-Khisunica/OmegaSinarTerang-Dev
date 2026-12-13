@@ -25,9 +25,13 @@ interface ReturnDetail {
   id: string
   returnNumber: string
   returnDate: string
-  salesInvoiceId: string
+  salesInvoiceId: string | null
+  salesInvoiceNumber: string | null
+  appliedInvoiceId: string | null
+  appliedInvoiceNumber: string | null
   customerId: string
   settlementType: 'REDUCE_INVOICE' | 'CASH'
+  destination: 'BAD_STOCK' | 'STORE'
   dppAmount: string
   outputVatAmount: string
   totalAmount: string
@@ -37,7 +41,6 @@ interface ReturnDetail {
   notes: string | null
   lines: ReturnLine[]
 }
-interface InvoiceRef { invoiceNumber: string }
 interface Setting { key: string, value: string }
 
 const route = useRoute()
@@ -82,12 +85,9 @@ async function loadAll() {
   salesReturn.value = detail
   customerMap.value = customers
   productMap.value = products
-  try {
-    const invoice = await api.get<InvoiceRef>(`/sales-invoices/${detail.salesInvoiceId}`)
-    invoiceNumber.value = invoice.invoiceNumber
-  } catch {
-    invoiceNumber.value = '-'
-  }
+  // Nomor faktur sudah ikut di GET /sales-returns/:id sejak 12 Des 2026 —
+  // retur tanpa faktur (barang sebelum saldo awal) tidak punya faktur asal.
+  invoiceNumber.value = detail.salesInvoiceNumber ?? 'Tanpa faktur (sebelum saldo awal)'
   // GET /settings adalah MASTER-only (CLAUDE.md §5) -- Operator (paling
   // sering mencetak nota) akan 403 di sini. Gagal senyap (header toko
   // kosong) daripada mematikan seluruh nota, pola sama nota lain.
@@ -238,7 +238,11 @@ async function triggerPrint() {
                 <span v-if="salesReturn.revisionNumber > 0">( Revisi ke-{{ salesReturn.revisionNumber }} )</span>
               </div>
               <div>FAKTUR ASAL&nbsp;: {{ invoiceNumber }}</div>
+              <div v-if="salesReturn.appliedInvoiceNumber && salesReturn.appliedInvoiceId !== salesReturn.salesInvoiceId">
+                DIPOTONG KE&nbsp;: {{ salesReturn.appliedInvoiceNumber }}
+              </div>
               <div>PENYELESAIAN&nbsp;: {{ SETTLEMENT_LABEL[salesReturn.settlementType] }}</div>
+              <div>TUJUAN&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;: {{ salesReturn.destination === 'STORE' ? 'Stok Toko (ditolak saat kirim)' : 'Bad Stock' }}</div>
             </div>
             <div>
               <div class="font-bold">

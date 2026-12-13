@@ -28,8 +28,14 @@ export class SalesReturnLine {
   // Anchor per baris ke faktur asal (CLAUDE.md §3 "Lain-lain") — inilah yang
   // membuat "wajib menunjuk faktur asal" konkret di level baris, dan yang
   // dipakai query sisa-qty (cegah retur melebihi qty yang pernah dijual).
-  @Column({ name: 'sales_invoice_line_id', type: 'uuid' })
-  salesInvoiceLineId: string;
+  // NULL hanya untuk retur PRE_OPENING (tanpa faktur, 12 Des 2026).
+  @Column({ name: 'sales_invoice_line_id', type: 'uuid', nullable: true })
+  salesInvoiceLineId: string | null;
+
+  // Satuan qtyInput — HANYA diisi retur PRE_OPENING (retur berfaktur
+  // mewarisi satuan baris faktur asal, lihat komentar qtyInput).
+  @Column({ name: 'unit_id', type: 'uuid', nullable: true })
+  unitId: string | null;
 
   // Didenormalisasi dari baris faktur asal.
   @Column({ name: 'product_id', type: 'uuid' })

@@ -83,7 +83,10 @@ export const navigationGroups: NavSection[] = [
       { label: 'Pindah Buku Kas', icon: 'i-lucide-repeat', to: '/kas-bank/pindah-buku', roles: ['MASTER', 'OPERATOR'] },
       // Pelunasan Kasbon (need_fixing.md #26) -- setor tunai kasbon karyawan
       // ke Kas Kecil, kode dokumen `PK`.
-      { label: 'Pelunasan Kasbon', icon: 'i-lucide-hand-coins', to: '/kas-bank/pelunasan-kasbon', roles: ['MASTER', 'OPERATOR'] }
+      { label: 'Pelunasan Kasbon', icon: 'i-lucide-hand-coins', to: '/kas-bank/pelunasan-kasbon', roles: ['MASTER', 'OPERATOR'] },
+      // Kompensasi Hutang-Piutang (12 Des 2026) -- barter: hutang ke pihak X
+      // disaling-hapuskan dengan piutang pihak X, kode dokumen `KP`.
+      { label: 'Kompensasi Hutang-Piutang', icon: 'i-lucide-arrow-left-right', to: '/kas-bank/kompensasi', roles: ['MASTER', 'OPERATOR'] }
     ]
   },
   {

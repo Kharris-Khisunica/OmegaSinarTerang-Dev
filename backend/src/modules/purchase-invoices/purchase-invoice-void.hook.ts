@@ -1,6 +1,7 @@
 import { Injectable, OnModuleInit } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 import { StockRecorderService } from '../../core/stock-recorder/stock-recorder.service';
+import { assertInvoiceNotOffset } from '../compensations/invoice-offset-guard';
 import { VoidHook } from '../../core/void/void-hook.interface';
 import { VoidEngineService } from '../../core/void/void.service';
 import {
@@ -25,6 +26,8 @@ export class PurchaseInvoiceVoidHook implements VoidHook, OnModuleInit {
   }
 
   async checkVoidable(sourceId: string, manager: EntityManager): Promise<void> {
+    // Faktur yang sudah dikompensasi (12 Des 2026, invoice-offset-guard.ts).
+    await assertInvoiceNotOffset('PURCHASE', sourceId, manager);
     await this.stockRecorderService.assertLotsUnconsumed(
       'PURCHASE_INVOICE',
       sourceId,

@@ -464,9 +464,8 @@ function resetForm() {
         label="Tanggal"
         required
       >
-        <UInput
+        <DateInput
           v-model="paymentDate"
-          type="date"
           class="w-full"
         />
       </UFormField>

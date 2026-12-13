@@ -30,7 +30,7 @@ export class SalesReturnVoidHook implements VoidHook, OnModuleInit {
       'SALES_RETURN',
       sourceId,
       manager,
-      'Barang dari retur ini sudah keluar dari Bad Stock (diretur ke supplier/dipindah) — tidak bisa di-VOID.',
+      'Barang dari retur ini sudah terpakai (diretur ke supplier, dijual, atau dipindah) — tidak bisa di-VOID.',
     );
   }
 

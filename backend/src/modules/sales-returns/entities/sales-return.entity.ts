@@ -19,6 +19,28 @@ export enum SalesReturnPrintStatus {
   PRINT_CANCELLED = 'PRINT_CANCELLED',
 }
 
+/**
+ * Tujuan barang retur (feedback testing 10 Des 2026 #4). BAD_STOCK = retur
+ * biasa/barang rusak (default, CLAUDE.md §3 "Bad stock"). STORE = barang
+ * DITOLAK saat pengiriman (diantar 100, diterima 70) yang kembali dalam
+ * keadaan baik ke stok jual.
+ */
+export enum SalesReturnDestination {
+  BAD_STOCK = 'BAD_STOCK',
+  STORE = 'STORE',
+}
+
+/**
+ * Sumber retur (keputusan user 12 Des 2026). INVOICE = menunjuk faktur asal
+ * (aturan baku CLAUDE.md §3). PRE_OPENING = SEMENTARA, barang BS yang
+ * terjual SEBELUM saldo awal (tidak punya faktur di sistem) — digerbangi
+ * settings.allow_pre_opening_sales_return.
+ */
+export enum SalesReturnSourceKind {
+  INVOICE = 'INVOICE',
+  PRE_OPENING = 'PRE_OPENING',
+}
+
 export enum SalesReturnSettlementType {
   REDUCE_INVOICE = 'REDUCE_INVOICE',
   CASH = 'CASH',
@@ -34,8 +56,23 @@ export class SalesReturn {
 
   // WAJIB menunjuk faktur asal (CLAUDE.md §3 "Lain-lain") — beda dari
   // Retur Pembelian yang menunjuk supplier, bukan faktur pembelian tertentu.
-  @Column({ name: 'sales_invoice_id', type: 'uuid' })
-  salesInvoiceId: string;
+  // NULL hanya untuk source_kind = PRE_OPENING (CHECK di DB).
+  @Column({ name: 'sales_invoice_id', type: 'uuid', nullable: true })
+  salesInvoiceId: string | null;
+
+  @Column({
+    name: 'source_kind',
+    type: 'varchar',
+    length: 20,
+    default: SalesReturnSourceKind.INVOICE,
+  })
+  sourceKind: SalesReturnSourceKind;
+
+  // Faktur yang sisa tagihannya DIPOTONG retur REDUCE_INVOICE ini (12 Des
+  // 2026) — boleh faktur lain milik pelanggan yang sama (faktur tgl 5
+  // dipotong retur barang faktur tgl 4). NULL (retur lama) = faktur asal.
+  @Column({ name: 'applied_invoice_id', type: 'uuid', nullable: true })
+  appliedInvoiceId: string | null;
 
   // Didenormalisasi dari faktur asal saat dibuat — dibutuhkan
   // ArAccountResolverService.resolve() dan tag customerId di jurnal (invarian
@@ -55,6 +92,13 @@ export class SalesReturn {
   settlementType: SalesReturnSettlementType;
 
   // Terisi HANYA kalau settlementType=CASH (CHECK constraint di migration).
+  @Column({
+    type: 'varchar',
+    length: 20,
+    default: SalesReturnDestination.BAD_STOCK,
+  })
+  destination: SalesReturnDestination;
+
   @Column({ name: 'cash_account_id', type: 'uuid', nullable: true })
   cashAccountId: string | null;
 

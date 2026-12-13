@@ -46,6 +46,7 @@ import { StockMovementType } from '../modules/stock/entities/stock-movement.enti
  * Pelunasan PIUTANG saldo awal (hotfix 09 Des 2026, lihat payOpeningReceivables()):
  *   node dist/scripts/void-opening-balance.js lunasi-piutang --kas <kode_akun_kas> --tanggal <YYYY-MM-DD> (--semua | --pelanggan <kode>[=<nominal>] ...) --user <username_master> --reason "<alasan>" [--execute]
  *   node dist/scripts/void-opening-balance.js batal-lunasi <entry_number> --user <username_master> --reason "<alasan>" [--execute]
+ *   node dist/scripts/void-opening-balance.js batal-titipan <nomor_mutasi_GD> --user <username_master> --reason "<alasan>" [--execute]
  */
 
 interface EntryRow {
@@ -1431,6 +1432,97 @@ async function voidOpeningReceivablePayment(
   });
 }
 
+/**
+ * batal-titipan: membatalkan SATU mutasi titipan saldo awal (sheet "Titipan"
+ * impor Saldo Awal, 12 Des 2026, feedback testing #11) yang salah input.
+ * Mutasi titipan tidak punya stok/lot/jurnal (CLAUDE.md §3 "Gudang"), jadi
+ * pembatalannya cukup posting_status -> VOIDED + alasan (tidak ada yang
+ * perlu dibalik) — dokumen tetap ada, nomor GD tidak hilang (§2.4). Hanya
+ * untuk mutasi is_opening_balance; mutasi titipan biasa tidak disentuh.
+ * Sesudahnya titipan yang benar bisa diimpor ulang lewat sheet "Titipan".
+ */
+async function voidOpeningTitipan(
+  dataSource: DataSource,
+  args: ReturnType<typeof parseArgs>,
+): Promise<void> {
+  const usage =
+    'Pemakaian: batal-titipan <nomor_mutasi_GD> --user <username_master> --reason "<alasan, min. 10 karakter>" [--execute]';
+  const { target, user, execute } = args;
+  if (!target || !user) throw new Error(usage);
+  const reason = assertReason(args.reason, usage);
+
+  await dataSource.transaction(async (manager) => {
+    const userId = await resolveMasterUser(user, manager);
+    const rows: {
+      id: string;
+      mutation_number: string;
+      mutation_date: string;
+      is_opening_balance: boolean;
+      posting_status: string;
+      customer_name: string | null;
+    }[] = await manager.query(
+      `SELECT wm.id, wm.mutation_number, wm.mutation_date::text AS mutation_date,
+              wm.is_opening_balance, wm.posting_status::text AS posting_status,
+              c.name AS customer_name
+         FROM warehouse_mutations wm
+         JOIN warehouses w ON w.id = wm.to_warehouse_id
+         LEFT JOIN customers c ON c.id = w.customer_id
+        WHERE wm.mutation_number = $1
+        FOR UPDATE OF wm`,
+      [target],
+    );
+    const mutation = rows[0];
+    if (!mutation || !mutation.is_opening_balance) {
+      throw new Error(`"${target}" bukan mutasi titipan saldo awal.`);
+    }
+    if (mutation.posting_status === 'VOIDED') {
+      throw new Error(`${mutation.mutation_number} sudah dibatalkan.`);
+    }
+    const lines: { product_name: string; qty_base_unit: string }[] =
+      await manager.query(
+        `SELECT p.display_name AS product_name, wml.qty_base_unit
+           FROM warehouse_mutation_lines wml
+           JOIN products p ON p.id = wml.product_id
+          WHERE wml.mutation_id = $1
+          ORDER BY wml.line_order`,
+        [mutation.id],
+      );
+    console.log(
+      `AKAN DIBATALKAN: ${mutation.mutation_number} (tanggal ${mutation.mutation_date}, titipan ${mutation.customer_name ?? '-'})`,
+    );
+    for (const l of lines) {
+      console.log(
+        `    ${l.product_name.padEnd(48)} ${Number(l.qty_base_unit)} (satuan dasar)`,
+      );
+    }
+    console.log('  tanpa stok/jurnal — hanya status jadi VOIDED.');
+    if (!execute) {
+      console.log(
+        '\nDRY-RUN — tidak ada yang diubah. Tambahkan --execute untuk menjalankan.',
+      );
+      throw new DryRunRollback();
+    }
+    await manager.query(
+      `UPDATE warehouse_mutations
+          SET posting_status = 'VOIDED', void_reason_code = 'SALAH_INPUT_SALDO_AWAL',
+              void_reason_note = $2, updated_at = now()
+        WHERE id = $1`,
+      [mutation.id, reason],
+    );
+    await manager.query(
+      `INSERT INTO audit_logs (user_id, action, entity, entity_id, before_data, after_data)
+       VALUES ($1, 'VOID_OPENING_TITIPAN', 'warehouse_mutations', $2, $3, $4)`,
+      [
+        userId,
+        mutation.id,
+        JSON.stringify({ postingStatus: 'POSTED' }),
+        JSON.stringify({ postingStatus: 'VOIDED', reason }),
+      ],
+    );
+    console.log(`\nSELESAI. ${mutation.mutation_number} dibatalkan (VOIDED).`);
+  });
+}
+
 function round4(value: number): number {
   return Math.round(value * 10000) / 10000;
 }
@@ -1445,10 +1537,11 @@ async function main(): Promise<void> {
     args.command !== 'koreksi' &&
     args.command !== 'tukar' &&
     args.command !== 'lunasi-piutang' &&
-    args.command !== 'batal-lunasi'
+    args.command !== 'batal-lunasi' &&
+    args.command !== 'batal-titipan'
   ) {
     console.log(
-      'Pemakaian:\n  list\n  void <entry_number|SEMUA> --user <username_master> --reason "<alasan>" [--execute]\n  koreksi <kode_produk> --lot <qty>@<harga> [--lot ...] [--satuan <nama>] [--nilai-lama <rupiah>] --user <username_master> --reason "<alasan>" [--execute]\n  tukar <kode_produk_A> <kode_produk_B> --user <username_master> --reason "<alasan>" [--execute]\n  lunasi-piutang --kas <kode_akun_kas> --tanggal <YYYY-MM-DD> (--semua | --pelanggan <kode>[=<nominal>] ...) --user <username_master> --reason "<alasan>" [--execute]\n  batal-lunasi <entry_number> --user <username_master> --reason "<alasan>" [--execute]',
+      'Pemakaian:\n  list\n  void <entry_number|SEMUA> --user <username_master> --reason "<alasan>" [--execute]\n  koreksi <kode_produk> --lot <qty>@<harga> [--lot ...] [--satuan <nama>] [--nilai-lama <rupiah>] --user <username_master> --reason "<alasan>" [--execute]\n  tukar <kode_produk_A> <kode_produk_B> --user <username_master> --reason "<alasan>" [--execute]\n  lunasi-piutang --kas <kode_akun_kas> --tanggal <YYYY-MM-DD> (--semua | --pelanggan <kode>[=<nominal>] ...) --user <username_master> --reason "<alasan>" [--execute]\n  batal-lunasi <entry_number> --user <username_master> --reason "<alasan>" [--execute]\n  batal-titipan <nomor_mutasi_GD> --user <username_master> --reason "<alasan>" [--execute]',
     );
     process.exitCode = 1;
     return;
@@ -1477,6 +1570,8 @@ async function main(): Promise<void> {
         app.get(ArAccountResolverService),
         args,
       );
+    } else if (args.command === 'batal-titipan') {
+      await voidOpeningTitipan(dataSource, args);
     } else if (args.command === 'batal-lunasi') {
       await voidOpeningReceivablePayment(
         dataSource,

@@ -83,7 +83,9 @@ export class SalesOrdersService {
         );
       }
 
-      const salesman = await this.resolveSalesman(dto.salesmanId, manager);
+      const salesman = dto.salesmanId
+        ? await this.resolveSalesman(dto.salesmanId, manager)
+        : null;
 
       const lineContexts = await this.resolveLineContexts(dto.lines, manager);
 
@@ -101,7 +103,7 @@ export class SalesOrdersService {
           orderNumber,
           orderDate: toDateOnlyString(orderDate),
           customerId: customer.id,
-          salesmanId: salesman.id,
+          salesmanId: salesman?.id ?? null,
           status: SalesOrderStatus.OPEN,
           notes: dto.notes ?? null,
           createdBy: user.sub,
@@ -122,7 +124,7 @@ export class SalesOrdersService {
     const sortColumn = resolveSortColumn(
       query.sortBy,
       SORTABLE_COLUMNS,
-      'orderDate',
+      'orderNumber',
     );
     const sortDir = resolveSortDir(query.sortDir);
 
@@ -187,9 +189,12 @@ export class SalesOrdersService {
         await this.periodLockValidatorService.validate(orderDate, manager);
       }
 
-      const salesmanId = dto.salesmanId
-        ? (await this.resolveSalesman(dto.salesmanId, manager)).id
-        : existing.salesmanId;
+      const salesmanId =
+        dto.salesmanId === null
+          ? null
+          : dto.salesmanId
+            ? (await this.resolveSalesman(dto.salesmanId, manager)).id
+            : existing.salesmanId;
 
       await manager.update(SalesOrder, id, {
         orderDate: toDateOnlyString(orderDate),

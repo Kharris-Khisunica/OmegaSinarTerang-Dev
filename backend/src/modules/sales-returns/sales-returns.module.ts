@@ -9,6 +9,7 @@ import { StockRecorderModule } from '../../core/stock-recorder/stock-recorder.mo
 import { DocumentReviseModule } from '../../core/document-revise/document-revise.module';
 import { StepUpModule } from '../../core/step-up/step-up.module';
 import { VoidModule } from '../../core/void/void.module';
+import { PaymentsModule } from '../payments/payments.module';
 import { SalesReturnVoidHook } from './sales-return-void.hook';
 import { Warehouse } from '../warehouses/entities/warehouse.entity';
 import { SalesReturnLine } from './entities/sales-return-line.entity';
@@ -30,6 +31,9 @@ import { SalesReturnsService } from './sales-returns.service';
     VoidModule,
     StepUpModule,
     DocumentReviseModule,
+    // Sisa tagihan faktur yang dipotong (12 Des 2026) — satu logika "sisa
+    // faktur" PaymentsService.lockInvoiceAndGetOutstandingCents().
+    PaymentsModule,
   ],
   controllers: [SalesReturnsController],
   providers: [SalesReturnsService, SalesReturnVoidHook],

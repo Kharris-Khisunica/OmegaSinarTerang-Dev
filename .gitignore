@@ -16,6 +16,10 @@ docs/referensi-asli/
 .baseline-16b/
 
 # Deployment produksi
-deploy/dist/
 backups/
 .env.production
+
+docs/template_laporan_kp_if4090_v1/
+log_activity.xlsx
+PROMPT_TUTORIAL_PDF.md
+template-logbook.xlsx

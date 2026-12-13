@@ -648,6 +648,7 @@ onMounted(async () => {
       :columns="columns"
       :filters="filters"
       :on-row-click="onRowClick"
+      :on-row-dblclick="openDetailSelected"
       selectable
       dense
       zebra
@@ -865,9 +866,8 @@ onMounted(async () => {
           </UFormField>
 
           <UFormField label="Tanggal Mutasi">
-            <UInput
+            <DateInput
               v-model="mutationDate"
-              type="date"
               class="w-full"
             />
           </UFormField>
@@ -997,6 +997,7 @@ onMounted(async () => {
             :rows="lines as unknown as Record<string, unknown>[]"
             :columns="lineColumns as Column<Record<string, unknown>>[]"
             :on-row-click="onLineRowClick"
+            :on-row-dblclick="openLineEditSelected"
             selectable
             dense
             zebra

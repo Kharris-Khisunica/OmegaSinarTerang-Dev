@@ -118,6 +118,16 @@ export const DOCUMENT_CONTINUITY_TYPES: Partial<
     amountExpression: 't.total_amount',
     label: 'Pembayaran (PAY)',
   },
+  COMPENSATION: {
+    table: 'compensations',
+    numberColumn: 'compensation_number',
+    dateColumn: 'compensation_date',
+    statusExpression: 't.posting_status',
+    partyExpression:
+      "(SELECT c.name FROM customers c WHERE c.id = t.customer_id) || ' / ' || (SELECT s.name FROM suppliers s WHERE s.id = t.supplier_id)",
+    amountExpression: 't.amount',
+    label: 'Kompensasi Hutang-Piutang (KP)',
+  },
   JOURNAL_ENTRY: {
     table: 'journal_entries',
     numberColumn: 'entry_number',

@@ -4,6 +4,7 @@ import { ExportModule } from '../../core/export/export.module';
 import { StockRecorderModule } from '../../core/stock-recorder/stock-recorder.module';
 import { PaymentsModule } from '../payments/payments.module';
 import { SettingsModule } from '../settings/settings.module';
+import { BalanceSheetService } from './balance-sheet.service';
 import { CashDailyReportService } from './cash-daily-report.service';
 import { DashboardService } from './dashboard.service';
 import { DocumentContinuityService } from './document-continuity.service';
@@ -42,6 +43,7 @@ import { StockReportsService } from './stock-reports.service';
     CashDailyReportService,
     OperationalExpenseReportService,
     DashboardService,
+    BalanceSheetService,
   ],
 })
 export class ReportsModule {}

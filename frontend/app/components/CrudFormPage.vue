@@ -596,10 +596,9 @@ watch(() => props.open, async (isOpen) => {
             class="w-full"
             @update:model-value="(v) => setField(field.key, v)"
           />
-          <UInput
+          <DateInput
             v-else-if="field.type === 'date'"
             :model-value="asString(field.key)"
-            type="date"
             :disabled="isDisabled(field)"
             class="w-full"
             @update:model-value="(v) => setField(field.key, v)"
@@ -885,10 +884,9 @@ watch(() => props.open, async (isOpen) => {
               class="w-full"
               @update:model-value="(v) => setField(field.key, v)"
             />
-            <UInput
+            <DateInput
               v-else-if="field.type === 'date'"
               :model-value="asString(field.key)"
-              type="date"
               :disabled="isDisabled(field)"
               class="w-full"
               @update:model-value="(v) => setField(field.key, v)"

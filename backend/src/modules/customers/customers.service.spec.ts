@@ -85,6 +85,7 @@ describe('CustomersService — kunci ar_account_id (Hari 18)', () => {
       arAccountResolverService,
       periodLockValidatorService,
       accountResolverService,
+      new DocumentCounterService(),
     );
 
     customersService = new CustomersService(
@@ -189,7 +190,7 @@ describe('CustomersService — kunci ar_account_id (Hari 18)', () => {
       { receivableLines: [{ customerId: customer.id, amount: 5_000 }] },
       userId,
     );
-    createdEntryIds.push(result.journalEntry.id);
+    createdEntryIds.push(result.journalEntry!.id);
 
     const balance = await arAccountResolverService.getCustomerBalance(
       customer.id,
@@ -211,7 +212,7 @@ describe('CustomersService — kunci ar_account_id (Hari 18)', () => {
       { receivableLines: [{ customerId: customer.id, amount: 2_500 }] },
       userId,
     );
-    createdEntryIds.push(result.journalEntry.id);
+    createdEntryIds.push(result.journalEntry!.id);
 
     const updated = await customersService.update(customer.id, {
       name: 'Nama Baru Meski Bersaldo',

@@ -42,6 +42,8 @@ interface TitipanRawRow {
   sales_invoice_id: string | null;
   invoice_number: string | null;
   invoice_date: string | null;
+  /** Titipan saldo awal (12 Des 2026) — tanpa faktur. */
+  is_opening_balance: boolean;
   qty_base_unit: string;
 }
 
@@ -269,7 +271,9 @@ export class StockReportsService {
           // (tampil kosong di export, bukan "NaN/NaN/NaN" dari Date invalid)
           // daripada memecahkan laporan.
           salesInvoiceId: r.sales_invoice_id,
-          invoiceNumber: r.invoice_number,
+          // Titipan saldo awal tidak punya faktur — ditandai "Saldo Awal".
+          invoiceNumber:
+            r.invoice_number ?? (r.is_opening_balance ? 'Saldo Awal' : null),
           invoiceDate: r.invoice_date,
           qtyText: this.formatQtyText(
             Number(r.qty_base_unit),
@@ -511,6 +515,7 @@ export class StockReportsService {
     return manager.query(
       `SELECT wml.product_id, w.customer_id, c.name AS customer_name,
               wm.sales_invoice_id, si.invoice_number, si.invoice_date,
+              wm.is_opening_balance,
               SUM(wml.qty_base_unit) AS qty_base_unit
          FROM warehouse_mutation_lines wml
          JOIN warehouse_mutations wm ON wm.id = wml.mutation_id
@@ -521,7 +526,8 @@ export class StockReportsService {
           AND wm.posting_status = 'POSTED'
           ${filterClause}
         GROUP BY wml.product_id, w.customer_id, c.name,
-                 wm.sales_invoice_id, si.invoice_number, si.invoice_date
+                 wm.sales_invoice_id, si.invoice_number, si.invoice_date,
+                 wm.is_opening_balance
         HAVING SUM(wml.qty_base_unit) <> 0`,
       params,
     );

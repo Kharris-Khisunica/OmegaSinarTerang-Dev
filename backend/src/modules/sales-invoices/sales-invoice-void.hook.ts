@@ -2,6 +2,7 @@ import { Injectable, OnModuleInit } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
 import { VoidHook } from '../../core/void/void-hook.interface';
 import { VoidEngineService } from '../../core/void/void.service';
+import { assertInvoiceNotOffset } from '../compensations/invoice-offset-guard';
 import { SalesOrdersService } from '../sales-orders/sales-orders.service';
 import {
   SalesInvoice,
@@ -31,8 +32,10 @@ export class SalesInvoiceVoidHook implements VoidHook, OnModuleInit {
     this.voidEngineService.registerHook('SALES_INVOICE', this);
   }
 
-  async checkVoidable(): Promise<void> {
-    // Tidak ada apa pun untuk diperiksa — lihat komentar kelas di atas.
+  async checkVoidable(sourceId: string, manager: EntityManager): Promise<void> {
+    // Faktur yang sudah dikompensasi / dipotong retur faktur lain (12 Des
+    // 2026) — lihat invoice-offset-guard.ts.
+    await assertInvoiceNotOffset('SALES', sourceId, manager);
   }
 
   async markVoided(

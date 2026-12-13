@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
+import { assertInvoiceNotOffset } from '../compensations/invoice-offset-guard';
 import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, Repository } from 'typeorm';
 import { AccountResolverService } from '../../core/account-resolver/account-resolver.service';
@@ -522,6 +523,31 @@ export class SalesInvoicesService {
       throw new BadRequestException('Faktur penjualan tidak ditemukan.');
     }
     await this.attachSalesOrderNumbers([invoice]);
+    const deductionRows: {
+      kind: 'RETUR' | 'KOMPENSASI';
+      document_number: string;
+      amount: string;
+    }[] = await this.dataSource.query(
+      `SELECT 'RETUR' AS kind, return_number AS document_number,
+              total_amount AS amount, return_date AS doc_date
+         FROM sales_returns
+        WHERE settlement_type = 'REDUCE_INVOICE' AND posting_status = 'POSTED'
+          AND total_amount > 0
+          AND COALESCE(applied_invoice_id, sales_invoice_id) = $1
+       UNION ALL
+       SELECT 'KOMPENSASI', c.compensation_number, cl.amount, c.compensation_date
+         FROM compensation_lines cl
+         JOIN compensations c ON c.id = cl.compensation_id
+        WHERE cl.invoice_type = 'SALES' AND cl.invoice_id = $1
+          AND c.posting_status = 'POSTED'
+        ORDER BY doc_date, document_number`,
+      [id],
+    );
+    invoice.deductions = deductionRows.map((r) => ({
+      kind: r.kind,
+      documentNumber: r.document_number,
+      amount: Number(r.amount),
+    }));
     return invoice;
   }
 
@@ -627,10 +653,17 @@ export class SalesInvoicesService {
       // (atau revisi penuh lewat reviseInvoice(), yang mengevaluasi ulang
       // salesOrderId -> salesman apa adanya, bukan patch sebagian seperti
       // di sini).
+      // SO tanpa salesman (opsional sejak feedback 10 Des 2026 #1) tidak
+      // mengunci apa pun -> salesman faktur boleh diedit seperti TOKO.
       if (existing.salesOrderId) {
-        throw new BadRequestException(
-          'Salesman pada faktur ini mengikuti Sales Order dan tidak bisa diubah langsung di sini.',
-        );
+        const so = await this.dataSource.manager.findOne(SalesOrder, {
+          where: { id: existing.salesOrderId },
+        });
+        if (so?.salesmanId) {
+          throw new BadRequestException(
+            'Salesman pada faktur ini mengikuti Sales Order dan tidak bisa diubah langsung di sini.',
+          );
+        }
       }
       salesman = await this.dataSource.manager.findOne(Salesman, {
         where: { id: dto.salesmanId },
@@ -970,6 +1003,9 @@ export class SalesInvoicesService {
           // membuat surat jalan/retur yang sudah ada seolah merujuk barang
           // yang salah. VOID + faktur baru tetap jadi jalan keluarnya.
           await this.assertNoDownstreamSalesDocuments(id, manager);
+          // Faktur yang sudah dikompensasi / dipotong retur faktur lain (12
+          // Des 2026) — nilai barunya bisa jatuh di bawah potongan itu.
+          await assertInvoiceNotOffset('SALES', id, manager);
 
           const arAccountId = await this.arAccountResolverService.resolve(
             customer,
@@ -1249,13 +1285,17 @@ export class SalesInvoicesService {
    * bisa diam-diam mengganti PJ saat invoicing. Saluran TOKO tidak punya SO
    * sama sekali -> dto.salesmanId wajib diisi manual, pola lama yang tidak
    * berubah.
+   *
+   * Feedback testing 10 Des 2026 #1: salesman SO OPSIONAL. SO yang TIDAK
+   * punya salesman diperlakukan seperti TOKO -> dto.salesmanId wajib diisi
+   * manual. SO yang punya salesman tetap terkunci seperti di atas.
    */
   private async resolveSalesman(
     salesOrderId: string | null,
     dtoSalesmanId: string | undefined,
     manager: EntityManager,
   ): Promise<Salesman> {
-    let salesmanId: string;
+    let salesmanId: string | null = null;
     if (salesOrderId) {
       const salesOrder = await manager.findOne(SalesOrder, {
         where: { id: salesOrderId },
@@ -1263,10 +1303,13 @@ export class SalesInvoicesService {
       // Tidak pernah null di titik ini —
       // assertChannelSalesOrderRequirement() sudah memastikan SO ini ada.
       salesmanId = salesOrder!.salesmanId;
-    } else {
+    }
+    if (!salesmanId) {
       if (!dtoSalesmanId) {
         throw new BadRequestException(
-          'Salesman wajib diisi — saluran TOKO tidak punya Sales Order yang membawa salesman.',
+          salesOrderId
+            ? 'Salesman wajib diisi — Sales Order ini tidak mencantumkan salesman.'
+            : 'Salesman wajib diisi — saluran TOKO tidak punya Sales Order yang membawa salesman.',
         );
       }
       salesmanId = dtoSalesmanId;

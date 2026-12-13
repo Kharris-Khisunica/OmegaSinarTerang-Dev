@@ -603,6 +603,7 @@ onMounted(loadOptions)
       endpoint="/operational-expenses"
       :columns="columns"
       :on-row-click="onRowClick"
+      :on-row-dblclick="openDetailSelected"
       selectable
       dense
       zebra
@@ -795,9 +796,8 @@ onMounted(loadOptions)
 
         <div class="grid grid-cols-2 gap-y-1.5 gap-x-4">
           <UFormField label="Tanggal">
-            <UInput
+            <DateInput
               v-model="expenseDate"
-              type="date"
               class="w-full"
               @update:model-value="markDirty"
             />
@@ -855,6 +855,7 @@ onMounted(loadOptions)
             :rows="lines as unknown as Record<string, unknown>[]"
             :columns="draftLineColumns as Column<Record<string, unknown>>[]"
             :on-row-click="onLineRowClick"
+            :on-row-dblclick="openLineEditSelected"
             selectable
             dense
             zebra
