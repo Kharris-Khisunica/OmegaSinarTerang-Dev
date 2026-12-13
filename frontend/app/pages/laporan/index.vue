@@ -29,6 +29,12 @@ const canViewBalanceSheet = computed(() => activeRole.value !== 'OPERATOR')
 
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
       <UPageCard
+        title="Laporan Harian"
+        description="Rekap harian ala buku GT: penjualan per salesman, piutang, pelunasan, biaya, hutang supplier sampai uang setor -- sekaligus Tutup Kas Harian."
+        icon="i-lucide-calendar-check"
+        to="/laporan/harian"
+      />
+      <UPageCard
         title="Kontinuitas Nomor Dokumen"
         description="Setiap nomor dari 0001 sampai terakhir terbit per jenis dokumen + periode -- VOID tetap tercatat dengan alasannya, nomor yang hilang ditandai merah."
         icon="i-lucide-list-ordered"

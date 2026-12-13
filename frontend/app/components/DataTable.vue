@@ -29,12 +29,15 @@ const props = withDefaults(defineProps<{
   emptyText?: string
   /** Kelas tambahan per baris (mis. menonjolkan baris BERMASALAH) -- digabung SETELAH kelas baku. */
   rowClass?: (row: T) => string
+  /** false = klik judul kolom tidak mengurutkan (laporan bertingkat yang urutan barisnya bermakna, mis. Laporan Harian). */
+  sortable?: boolean
   /** Query tetap yang SELALU dikirim (mis. `{invoiceType:'PURCHASE'}` untuk memisah dua halaman
    *  riwayat yang berbagi satu endpoint) -- beda dari `filters`: tidak sinkron ke URL, tidak
    *  ditampilkan/diubah operator. */
   staticQuery?: Record<string, string | number | boolean>
 }>(), {
   searchable: true,
+  sortable: true,
   searchPlaceholder: 'Cari...',
   filters: () => [],
   rowActions: () => [],
@@ -182,6 +185,7 @@ function clearFilter(key: string) {
 }
 
 function toggleSort(key: string) {
+  if (!props.sortable) return
   if (sort.value?.key === key) {
     sort.value = sort.value.dir === 'asc' ? { key, dir: 'desc' } : null
   } else {
@@ -357,7 +361,7 @@ defineExpose({ reload: load, selectedRow, clearSelection })
             <th
               v-for="column in columns"
               :key="column.key"
-              :class="[cellPadding(), 'font-medium select-none cursor-pointer whitespace-nowrap']"
+              :class="[cellPadding(), 'font-medium select-none whitespace-nowrap', sortable ? 'cursor-pointer' : '']"
               :style="column.width ? { width: column.width } : undefined"
               @click="toggleSort(column.key)"
             >

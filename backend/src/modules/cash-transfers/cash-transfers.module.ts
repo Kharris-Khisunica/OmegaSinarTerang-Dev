@@ -21,5 +21,7 @@ import { CashTransfersService } from './cash-transfers.service';
   ],
   controllers: [CashTransfersController],
   providers: [CashTransfersService, CashTransferVoidHook],
+  // Diekspor untuk Tutup Kas Harian (DailyReportModule, 13 Des 2026).
+  exports: [CashTransfersService],
 })
 export class CashTransfersModule {}

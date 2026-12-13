@@ -85,9 +85,30 @@ const SETTING_META: Record<string, SettingMeta> = {
     label: 'Izinkan Retur Penjualan Tanpa Faktur',
     description: 'Untuk barang BS yang terjual SEBELUM saldo awal (tidak ada fakturnya di program). Matikan begitu stok lama sudah habis — sesudah itu setiap Retur Penjualan wajib menunjuk faktur asal.',
     type: 'boolean'
+  },
+  // Tutup Kas Harian (Laporan Harian, 13 Des 2026) -- kode akun, bukan UUID.
+  petty_cash_target_balance: {
+    label: 'Target Saldo Kas Kecil',
+    description: 'Saat Tutup Kas Harian, Kas Kecil diisi ulang dari Kas Toko sampai saldonya sebesar ini; sisa Kas Toko disetor ke Kas Besar.',
+    type: 'currency'
+  },
+  store_cash_account_code: {
+    label: 'Kode Akun Kas Toko',
+    description: 'Akun kas penerimaan toko yang disetor seluruhnya ke Kas Besar saat Tutup Kas Harian.',
+    type: 'text'
+  },
+  petty_cash_account_code: {
+    label: 'Kode Akun Kas Kecil',
+    description: 'Akun Kas Kecil yang diisi ulang sampai target saat Tutup Kas Harian.',
+    type: 'text'
+  },
+  main_cash_account_code: {
+    label: 'Kode Akun Kas Besar',
+    description: 'Akun tujuan setoran Tutup Kas Harian.',
+    type: 'text'
   }
 }
-const SETTING_ORDER = ['company_is_pkp', 'tax_calculation_mode', 'backdate_max_days', 'aging_bucket_days', 'cash_outflow_approval_threshold', 'allow_pre_opening_sales_return']
+const SETTING_ORDER = ['company_is_pkp', 'tax_calculation_mode', 'backdate_max_days', 'aging_bucket_days', 'cash_outflow_approval_threshold', 'allow_pre_opening_sales_return', 'petty_cash_target_balance', 'store_cash_account_code', 'petty_cash_account_code', 'main_cash_account_code']
 
 const api = useApi()
 const toast = useToast()

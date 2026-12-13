@@ -45,6 +45,7 @@ import { DeliveryOrdersModule } from './modules/delivery-orders/delivery-orders.
 import { PaymentsModule } from './modules/payments/payments.module';
 import { ReportsModule } from './modules/reports/reports.module';
 import { CashTransfersModule } from './modules/cash-transfers/cash-transfers.module';
+import { DailyReportModule } from './modules/daily-report/daily-report.module';
 import { KasbonRepaymentsModule } from './modules/kasbon-repayments/kasbon-repayments.module';
 import { CompensationsModule } from './modules/compensations/compensations.module';
 import { StockOpnamesModule } from './modules/stock-opnames/stock-opnames.module';
@@ -106,6 +107,7 @@ import { WorkersModule } from './modules/workers/workers.module';
     PaymentsModule,
     ReportsModule,
     CashTransfersModule,
+    DailyReportModule,
     KasbonRepaymentsModule,
     CompensationsModule,
     StockOpnamesModule,

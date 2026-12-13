@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
-import { DataSource } from 'typeorm';
+import { DataSource, EntityManager } from 'typeorm';
 import { AccountResolverService } from '../../core/account-resolver/account-resolver.service';
 import { DocumentCounterService } from '../../core/document-counter/document-counter.service';
 import { JournalPosterService } from '../../core/journal-poster/journal-poster.service';
@@ -118,58 +118,78 @@ export class CashTransfersService {
       'Kas/Bank (tujuan)',
     );
 
+    return this.dataSource.transaction((manager) =>
+      this.createWithinTransaction(dto, user, manager),
+    );
+  }
+
+  /**
+   * Inti create() TANPA membuka transaction sendiri — dipakai Tutup Kas
+   * Harian (DailyCashClosingsService) supaya dua PB (isi ulang Kas Kecil +
+   * setoran ke Kas Besar) terbit dalam SATU transaction bersama baris
+   * daily_cash_closings (CLAUDE.md §2.3: tidak ada state setengah jadi).
+   * Validasi akun kas tetap dijalankan di sini, bukan di pemanggil.
+   */
+  async createWithinTransaction(
+    dto: CreateCashTransferDto,
+    user: AuthenticatedUser,
+    manager: EntityManager,
+  ): Promise<CreateCashTransferResult> {
+    if (dto.fromCashAccountId === dto.toCashAccountId) {
+      throw new BadRequestException(
+        'Akun kas asal dan tujuan tidak boleh sama.',
+      );
+    }
     const transferDate = parseDateOnly(dto.transferDate);
 
-    return this.dataSource.transaction(async (manager) => {
-      const documentNumber = await this.documentCounterService.getNextNumber(
-        'CASH_TRANSFER',
-        transferDate,
-        manager,
-      );
+    const documentNumber = await this.documentCounterService.getNextNumber(
+      'CASH_TRANSFER',
+      transferDate,
+      manager,
+    );
 
-      const cashTransfer = await manager.save(
-        CashTransfer,
-        manager.create(CashTransfer, {
-          documentNumber,
-          transferDate: dto.transferDate,
-          fromCashAccountId: dto.fromCashAccountId,
-          toCashAccountId: dto.toCashAccountId,
-          amount: dto.amount.toFixed(2),
-          note: dto.note ?? null,
-          createdBy: user.sub,
-        }),
-      );
+    const cashTransfer = await manager.save(
+      CashTransfer,
+      manager.create(CashTransfer, {
+        documentNumber,
+        transferDate: dto.transferDate,
+        fromCashAccountId: dto.fromCashAccountId,
+        toCashAccountId: dto.toCashAccountId,
+        amount: dto.amount.toFixed(2),
+        note: dto.note ?? null,
+        createdBy: user.sub,
+      }),
+    );
 
-      const journalEntry = await this.journalPosterService.post(
-        {
-          entryDate: transferDate,
-          description: dto.note
-            ? `Pindah Buku Kas ${documentNumber} — ${dto.note}`
-            : `Pindah Buku Kas ${documentNumber}`,
-          sourceType: 'CASH_TRANSFER',
-          sourceId: cashTransfer.id,
-          createdBy: user.sub,
-          periodLockMaxDaysOverride: BACKDATE_MAX_DAYS_OVERRIDE,
-          lines: [
-            {
-              accountId: dto.toCashAccountId,
-              debit: dto.amount,
-              credit: 0,
-              description: 'Kas masuk (Pindah Buku Kas)',
-            },
-            {
-              accountId: dto.fromCashAccountId,
-              debit: 0,
-              credit: dto.amount,
-              description: 'Kas keluar (Pindah Buku Kas)',
-            },
-          ],
-        },
-        manager,
-      );
+    const journalEntry = await this.journalPosterService.post(
+      {
+        entryDate: transferDate,
+        description: dto.note
+          ? `Pindah Buku Kas ${documentNumber} — ${dto.note}`
+          : `Pindah Buku Kas ${documentNumber}`,
+        sourceType: 'CASH_TRANSFER',
+        sourceId: cashTransfer.id,
+        createdBy: user.sub,
+        periodLockMaxDaysOverride: BACKDATE_MAX_DAYS_OVERRIDE,
+        lines: [
+          {
+            accountId: dto.toCashAccountId,
+            debit: dto.amount,
+            credit: 0,
+            description: 'Kas masuk (Pindah Buku Kas)',
+          },
+          {
+            accountId: dto.fromCashAccountId,
+            debit: 0,
+            credit: dto.amount,
+            description: 'Kas keluar (Pindah Buku Kas)',
+          },
+        ],
+      },
+      manager,
+    );
 
-      return { cashTransfer, journalEntry };
-    });
+    return { cashTransfer, journalEntry };
   }
 
   /**
