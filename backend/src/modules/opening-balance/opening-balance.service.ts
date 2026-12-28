@@ -7,6 +7,11 @@ import { JournalPosterService } from '../../core/journal-poster/journal-poster.s
 import { PeriodLockValidatorService } from '../../core/period-lock/period-lock-validator.service';
 import { ArAccountResolverService } from '../../core/receivables/ar-account-resolver.service';
 import { StockRecorderService } from '../../core/stock-recorder/stock-recorder.service';
+import {
+  buildShortfallAdjustmentLines,
+  sumShortfallCostDifference,
+} from '../../core/stock-recorder/shortfall-adjustment-lines';
+import { RecordInMovement } from '../../core/stock-recorder/dto/stock-recorder.dto';
 import { Customer } from '../customers/entities/customer.entity';
 import { JournalEntry } from '../journal-entries/entities/journal-entry.entity';
 import { Supplier } from '../suppliers/entities/supplier.entity';
@@ -141,7 +146,7 @@ export class OpeningBalanceService {
         }
       }
 
-      const stockMovements: StockMovement[] = [];
+      const stockMovements: RecordInMovement[] = [];
       for (const line of stockLines) {
         const movement = await this.stockRecorderService.recordIn(
           {
@@ -295,6 +300,17 @@ export class OpeningBalanceService {
           });
         }
       }
+
+      // E2: saldo awal yang masuk sesudah ada penjualan (stok minus) menutup
+      // kekurangan itu — selisih harga ke HPP, berpasangan sendiri (balance).
+      journalLines.push(
+        ...(await buildShortfallAdjustmentLines(
+          sumShortfallCostDifference(stockMovements),
+          this.accountResolverService,
+          manager,
+          'saldo awal',
+        )),
+      );
 
       // Submit yang hanya berisi titipan tidak punya nilai untuk dijurnal.
       const journalEntry =

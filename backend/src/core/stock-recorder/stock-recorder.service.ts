@@ -18,6 +18,8 @@ import {
   ReconcileFilter,
   ReconcileRow,
   RecordInDto,
+  RecordInMovement,
+  ShortfallSettlementSummary,
   RecordOutDto,
   RecordOutResult,
   TransferDto,
@@ -93,10 +95,17 @@ export class StockRecorderService {
     private readonly productsService: ProductsService,
   ) {}
 
+  /**
+   * E2 (28 Des 2026): lot baru LEBIH DULU menutup stok minus yang masih
+   * terbuka di produk+gudang ini (urut tanggal kekurangan tertua), baru
+   * sisanya tersedia untuk FIFO. Hasilnya: saldo = Σ lot.qty_remaining −
+   * Σ shortfall.qty_open selalu. Selisih harga lot vs harga cadangan
+   * dikembalikan di `shortfallSettlement` untuk jurnal penyesuaian pemanggil.
+   */
   async recordIn(
     dto: RecordInDto,
     manager: EntityManager,
-  ): Promise<StockMovement> {
+  ): Promise<RecordInMovement> {
     if (dto.qtyBaseUnit <= 0) {
       throw new BadRequestException(
         'qtyBaseUnit harus lebih besar dari 0 untuk recordIn.',
@@ -132,7 +141,17 @@ export class StockRecorderService {
       // AddMovementIdToStockCostLots.
       movementId: savedMovement.id,
     });
-    await manager.save(StockCostLot, lot);
+    const savedLot = await manager.save(StockCostLot, lot);
+
+    const shortfallSettlement = await this.settleOpenShortfalls(
+      savedLot.id,
+      savedMovement.id,
+      dto.productId,
+      dto.warehouseId,
+      dto.qtyBaseUnit,
+      dto.unitCost,
+      manager,
+    );
 
     await this.upsertBalance(
       dto.productId,
@@ -142,7 +161,7 @@ export class StockRecorderService {
     );
     await this.productsService.lockCode(dto.productId, manager);
 
-    return savedMovement;
+    return Object.assign(savedMovement, { shortfallSettlement });
   }
 
   async recordOut(
@@ -176,11 +195,9 @@ export class StockRecorderService {
     }
 
     let totalCost = lotCost;
+    let fallbackUnitCost = 0;
     if (shortfallQty > 0) {
-      const fallbackUnitCost = await this.getLatestCostBasis(
-        dto.productId,
-        manager,
-      );
+      fallbackUnitCost = await this.getLatestCostBasis(dto.productId, manager);
       totalCost += shortfallQty * fallbackUnitCost;
     }
     const avgUnitCost = totalCost / dto.qtyBaseUnit;
@@ -201,6 +218,12 @@ export class StockRecorderService {
     const consumptions = await this.saveConsumptions(
       portions,
       savedMovement.id,
+      manager,
+    );
+    await this.recordShortfall(
+      savedMovement,
+      shortfallQty,
+      fallbackUnitCost,
       manager,
     );
 
@@ -284,6 +307,12 @@ export class StockRecorderService {
     });
     const savedMovementOut = await manager.save(StockMovement, movementOut);
     await this.saveConsumptions(portions, savedMovementOut.id, manager);
+    await this.recordShortfall(
+      savedMovementOut,
+      shortfallQty,
+      fallbackUnitCost,
+      manager,
+    );
 
     const movementIn = manager.create(StockMovement, {
       productId: dto.productId,
@@ -416,12 +445,27 @@ export class StockRecorderService {
         'Lot yang dibentuk movement ini tidak ditemukan.',
       );
     }
+    // E2: porsi lot yang dipakai menutup stok minus BUKAN "terjual" — boleh
+    // dibalik (keputusan user 28 Des 2026), stok kembali minus seperti
+    // sebelum barang ini masuk.
+    const settlements = await this.findActiveSettlements(
+      lots.map((lot) => lot.id),
+      manager,
+    );
     for (const lot of lots) {
-      if (Number(lot.qty_remaining) !== Number(lot.qty_in)) {
+      const settled = settlements
+        .filter((s) => s.lot_id === lot.id)
+        .reduce((sum, s) => sum + Number(s.qty), 0);
+      if (!sameQty(Number(lot.qty_remaining) + settled, Number(lot.qty_in))) {
         throw new BadRequestException(
           'Barang dari faktur ini sudah terjual. Buat retur pembelian, bukan pembatalan.',
         );
       }
+    }
+    if (settlements.some((s) => s.closed_by_movement_id !== null)) {
+      throw new BadRequestException(
+        'Sebagian barang dari dokumen ini dipakai menutup stok minus dari penjualan yang sudah dibatalkan. Buat retur pembelian, bukan pembatalan.',
+      );
     }
 
     let totalQtyIn = 0;
@@ -452,6 +496,20 @@ export class StockRecorderService {
       createdBy: userId,
     });
     const savedReversal = await manager.save(StockMovement, reversal);
+
+    // Buka kembali kekurangan yang tadi ditutup lot ini. Jurnal
+    // penyesuaiannya ikut terbalik karena ada di jurnal dokumen yang sama
+    // (VoidEngine/DocumentRevise membalik seluruh entry).
+    for (const settlement of settlements) {
+      await manager.query(
+        `UPDATE stock_shortfalls SET qty_open = qty_open + $1 WHERE id = $2`,
+        [settlement.qty, settlement.shortfall_id],
+      );
+      await manager.query(
+        `UPDATE stock_shortfall_settlements SET reversed_movement_id = $1 WHERE id = $2`,
+        [savedReversal.id, settlement.id],
+      );
+    }
 
     await this.upsertBalance(
       movement.productId,
@@ -533,6 +591,51 @@ export class StockRecorderService {
     });
     const savedReversal = await manager.save(StockMovement, reversal);
 
+    // E2: kekurangan milik movement ini. Bagian yang masih terbuka cukup
+    // ditutup (saldo pulih lewat upsertBalance). Bagian yang SUDAH ditutup
+    // lot lain: barang lot itu sudah "dipakai" penjualan ini, jadi saat
+    // penjualan batal barangnya kembali sebagai lot berharga cadangan —
+    // persis nilai HPP yang dibalik jurnal VOID, tanpa jurnal tambahan.
+    const shortfalls: {
+      id: string;
+      qty: string;
+      qty_open: string;
+      fallback_unit_cost: string;
+      shortfall_date: string;
+    }[] = await manager.query(
+      `SELECT id, qty, qty_open, fallback_unit_cost, shortfall_date::text AS shortfall_date
+       FROM stock_shortfalls
+       WHERE out_movement_id = $1 AND closed_by_movement_id IS NULL
+       FOR UPDATE`,
+      [movement.id],
+    );
+    for (const shortfall of shortfalls) {
+      const settledQty = Number(
+        (Number(shortfall.qty) - Number(shortfall.qty_open)).toFixed(4),
+      );
+      if (settledQty > 0) {
+        await manager.save(
+          StockCostLot,
+          manager.create(StockCostLot, {
+            productId: movement.productId,
+            warehouseId: movement.warehouseId,
+            lotDate: shortfall.shortfall_date,
+            qtyIn: settledQty.toFixed(4),
+            qtyRemaining: settledQty.toFixed(4),
+            unitCost: Number(shortfall.fallback_unit_cost).toFixed(4),
+            supplierId: null,
+            sourceType: 'SHORTFALL_RESTORE',
+            sourceId: movement.id,
+            movementId: savedReversal.id,
+          }),
+        );
+      }
+      await manager.query(
+        `UPDATE stock_shortfalls SET qty_open = 0, closed_by_movement_id = $1 WHERE id = $2`,
+        [savedReversal.id, shortfall.id],
+      );
+    }
+
     await this.upsertBalance(
       movement.productId,
       movement.warehouseId,
@@ -604,17 +707,135 @@ export class StockRecorderService {
     if (activeMovementIds.length === 0) {
       return;
     }
-    const lots: { qty_in: string; qty_remaining: string }[] =
+    const lots: { id: string; qty_in: string; qty_remaining: string }[] =
       await manager.query(
-        `SELECT qty_in, qty_remaining FROM stock_cost_lots WHERE movement_id = ANY($1)`,
+        `SELECT id, qty_in, qty_remaining FROM stock_cost_lots WHERE movement_id = ANY($1)`,
         [activeMovementIds],
       );
-    const consumed = lots.some(
-      (lot) => Number(lot.qty_remaining) !== Number(lot.qty_in),
+    // E2: porsi yang menutup stok minus dihitung "belum terpakai" — sama
+    // dengan aturan reverseIn() di atas.
+    const settlements = await this.findActiveSettlements(
+      lots.map((lot) => lot.id),
+      manager,
     );
-    if (consumed) {
+    const consumed = lots.some((lot) => {
+      const settled = settlements
+        .filter((s) => s.lot_id === lot.id)
+        .reduce((sum, s) => sum + Number(s.qty), 0);
+      return !sameQty(Number(lot.qty_remaining) + settled, Number(lot.qty_in));
+    });
+    if (consumed || settlements.some((s) => s.closed_by_movement_id !== null)) {
       throw new BadRequestException(message);
     }
+  }
+
+  /** Penutupan stok minus yang masih berlaku untuk lot-lot ini. */
+  private async findActiveSettlements(
+    lotIds: string[],
+    manager: EntityManager,
+  ): Promise<
+    {
+      id: string;
+      lot_id: string;
+      shortfall_id: string;
+      qty: string;
+      closed_by_movement_id: string | null;
+    }[]
+  > {
+    if (lotIds.length === 0) return [];
+    return manager.query(
+      `SELECT s.id, s.lot_id, s.shortfall_id, s.qty, sf.closed_by_movement_id
+       FROM stock_shortfall_settlements s
+       JOIN stock_shortfalls sf ON sf.id = s.shortfall_id
+       WHERE s.lot_id = ANY($1) AND s.reversed_movement_id IS NULL
+       FOR UPDATE OF s, sf`,
+      [lotIds],
+    );
+  }
+
+  /** E2: catat kekurangan lot (stok minus) milik satu movement keluar. */
+  private async recordShortfall(
+    outMovement: StockMovement,
+    shortfallQty: number,
+    fallbackUnitCost: number,
+    manager: EntityManager,
+  ): Promise<void> {
+    if (shortfallQty <= 0) return;
+    await manager.query(
+      `INSERT INTO stock_shortfalls
+         (product_id, warehouse_id, out_movement_id, shortfall_date, qty, qty_open, fallback_unit_cost)
+       VALUES ($1, $2, $3, $4, $5, $5, $6)`,
+      [
+        outMovement.productId,
+        outMovement.warehouseId,
+        outMovement.id,
+        outMovement.movementDate,
+        shortfallQty.toFixed(4),
+        fallbackUnitCost.toFixed(4),
+      ],
+    );
+  }
+
+  /**
+   * E2: tutup kekurangan terbuka produk+gudang (tertua dulu) dengan lot yang
+   * baru masuk. FOR UPDATE supaya dua barang masuk bersamaan tidak menutup
+   * kekurangan yang sama dua kali (pola sama consumeFifo §2.7).
+   */
+  private async settleOpenShortfalls(
+    lotId: string,
+    inMovementId: string,
+    productId: string,
+    warehouseId: string,
+    qtyIn: number,
+    lotUnitCost: number,
+    manager: EntityManager,
+  ): Promise<ShortfallSettlementSummary> {
+    const open: { id: string; qty_open: string; fallback_unit_cost: string }[] =
+      await manager.query(
+        `SELECT id, qty_open, fallback_unit_cost FROM stock_shortfalls
+         WHERE product_id = $1 AND warehouse_id = $2 AND qty_open > 0
+         ORDER BY shortfall_date ASC, seq ASC
+         FOR UPDATE`,
+        [productId, warehouseId],
+      );
+    let available = qtyIn;
+    let settledQty = 0;
+    let costDifference = 0;
+    for (const shortfall of open) {
+      if (available <= 0) break;
+      const take = Number(
+        Math.min(available, Number(shortfall.qty_open)).toFixed(4),
+      );
+      if (take <= 0) continue;
+      const fallback = Number(shortfall.fallback_unit_cost);
+      await manager.query(
+        `INSERT INTO stock_shortfall_settlements
+           (shortfall_id, lot_id, in_movement_id, qty, lot_unit_cost, fallback_unit_cost)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [
+          shortfall.id,
+          lotId,
+          inMovementId,
+          take.toFixed(4),
+          lotUnitCost.toFixed(4),
+          fallback.toFixed(4),
+        ],
+      );
+      await manager.query(
+        `UPDATE stock_shortfalls SET qty_open = qty_open - $1 WHERE id = $2`,
+        [take.toFixed(4), shortfall.id],
+      );
+      available = Number((available - take).toFixed(4));
+      settledQty = Number((settledQty + take).toFixed(4));
+      costDifference += take * (lotUnitCost - fallback);
+    }
+    if (settledQty > 0) {
+      await manager.query(
+        `UPDATE stock_cost_lots SET qty_remaining = qty_remaining - $1 WHERE id = $2`,
+        [settledQty.toFixed(4), lotId],
+      );
+    }
+    return { qty: settledQty, costDifference };
   }
 
   /**
@@ -865,6 +1086,11 @@ export class StockRecorderService {
 
     return `Stok ${productName} di ${warehouseName} minus ${Math.abs(balance)} ${baseUnit}`.trim();
   }
+}
+
+/** Qty NUMERIC(16,4): bandingkan sampai 4 desimal, bukan float mentah. */
+function sameQty(a: number, b: number): boolean {
+  return Math.abs(a - b) < 0.00005;
 }
 
 function toDateOnlyString(date: Date): string {

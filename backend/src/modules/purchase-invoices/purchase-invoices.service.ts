@@ -13,6 +13,11 @@ import { DocumentCounterService } from '../../core/document-counter/document-cou
 import { PrintLockService } from '../../core/print-lock/print-lock.service';
 import { StepUpService } from '../../core/step-up/step-up.service';
 import { StockRecorderService } from '../../core/stock-recorder/stock-recorder.service';
+import {
+  buildShortfallAdjustmentLines,
+  sumShortfallCostDifference,
+} from '../../core/stock-recorder/shortfall-adjustment-lines';
+import { RecordInMovement } from '../../core/stock-recorder/dto/stock-recorder.dto';
 import { TaxRateResolverService } from '../../core/tax-rates/tax-rate-resolver.service';
 import { VoidEngineService } from '../../core/void/void.service';
 import {
@@ -253,6 +258,7 @@ export class PurchaseInvoicesService {
       );
 
       const goodsReceiptLines: GoodsReceiptLine[] = [];
+      const inMovements: RecordInMovement[] = [];
       for (let i = 0; i < lineContexts.length; i++) {
         const ctx = lineContexts[i];
         // SELALU ke STORE, tidak pernah langsung ke BAD_STOCK (CLAUDE.md §3
@@ -273,6 +279,7 @@ export class PurchaseInvoicesService {
           },
           manager,
         );
+        inMovements.push(movement);
 
         const grLine = await manager.save(
           GoodsReceiptLine,
@@ -359,6 +366,16 @@ export class PurchaseInvoicesService {
           description: `Diskon faktur pembelian ${invoiceNumber}`,
         });
       }
+
+      // E2: barang yang menutup stok minus -> penyesuaian HPP di jurnal ini.
+      journalLines.push(
+        ...(await buildShortfallAdjustmentLines(
+          sumShortfallCostDifference(inMovements),
+          this.accountResolverService,
+          manager,
+          `faktur pembelian ${invoiceNumber}`,
+        )),
+      );
 
       const journalEntry = await this.journalPosterService.post(
         {
@@ -832,6 +849,7 @@ export class PurchaseInvoicesService {
             savedLines.push(line);
           }
 
+          const inMovements: RecordInMovement[] = [];
           for (let i = 0; i < lineContexts.length; i++) {
             const ctx = lineContexts[i];
             // SELALU ke STORE, lotDate WAJIB receiptDate (CLAUDE.md §3) —
@@ -852,6 +870,7 @@ export class PurchaseInvoicesService {
               },
               manager,
             );
+            inMovements.push(movement);
 
             await manager.save(
               GoodsReceiptLine,
@@ -927,6 +946,18 @@ export class PurchaseInvoicesService {
               description: `Diskon faktur pembelian ${existing.invoiceNumber} (revisi)`,
             });
           }
+
+          // E2: sama dengan create() — lot lama sudah dibalik (stok minus
+          // dibuka kembali) sebelum applyChanges, jadi posting ulang menutup
+          // ulang kekurangan itu dengan harga hasil revisi.
+          journalLines.push(
+            ...(await buildShortfallAdjustmentLines(
+              sumShortfallCostDifference(inMovements),
+              this.accountResolverService,
+              manager,
+              `faktur pembelian ${existing.invoiceNumber} (revisi)`,
+            )),
+          );
 
           return {
             repostDate: receiptDate,

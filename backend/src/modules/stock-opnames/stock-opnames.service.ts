@@ -7,6 +7,7 @@ import { PostJournalLineDto } from '../../core/journal-poster/dto/post-journal.d
 import { JournalPosterService } from '../../core/journal-poster/journal-poster.service';
 import { PeriodLockValidatorService } from '../../core/period-lock/period-lock-validator.service';
 import { StockRecorderService } from '../../core/stock-recorder/stock-recorder.service';
+import { buildShortfallAdjustmentLines } from '../../core/stock-recorder/shortfall-adjustment-lines';
 import { VoidEngineService } from '../../core/void/void.service';
 import {
   buildPaginatedResult,
@@ -132,6 +133,7 @@ export class StockOpnamesService {
 
       let shortageCents = 0;
       let surplusCents = 0;
+      let shortfallCostDifference = 0;
       for (const line of lines) {
         const diff = Number(line.diffQtyBase);
         if (Math.abs(diff) < QTY_EPSILON) continue;
@@ -179,6 +181,8 @@ export class StockOpnamesService {
           );
           const valueCents = Math.round(diff * unitCost * 100);
           surplusCents += valueCents;
+          shortfallCostDifference +=
+            movement.shortfallSettlement.costDifference;
           await manager.update(StockOpnameLine, line.id, {
             unitCost: unitCost.toFixed(4),
             diffValue: (valueCents / 100).toFixed(2),
@@ -192,6 +196,15 @@ export class StockOpnamesService {
         shortageCents,
         surplusCents,
         manager,
+      );
+      // E2: kelebihan fisik yang menutup stok minus -> penyesuaian HPP.
+      journalLines.push(
+        ...(await buildShortfallAdjustmentLines(
+          shortfallCostDifference,
+          this.accountResolverService,
+          manager,
+          `stok opname ${opname.documentNumber}`,
+        )),
       );
       if (journalLines.length > 0) {
         await this.journalPosterService.post(

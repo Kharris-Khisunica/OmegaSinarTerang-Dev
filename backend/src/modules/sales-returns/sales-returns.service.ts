@@ -16,6 +16,7 @@ import { Role } from '../../common/enums/role.enum';
 import { ActionType } from '../authorization-requests/action-type.enum';
 import { ArAccountResolverService } from '../../core/receivables/ar-account-resolver.service';
 import { StockRecorderService } from '../../core/stock-recorder/stock-recorder.service';
+import { buildShortfallAdjustmentLines } from '../../core/stock-recorder/shortfall-adjustment-lines';
 import {
   buildPaginatedResult,
   PaginatedResult,
@@ -270,6 +271,8 @@ export class SalesReturnsService {
     const savedLines: SalesReturnLine[] = [];
     let totalDppRawCents = 0;
     let totalCostCents = 0;
+    // E2: barang retur yang menutup stok minus di gudang tujuan.
+    let shortfallCostDifference = 0;
     const seenQtyBaseUnitByLine = new Map<string, number>();
 
     for (let i = 0; i < dto.lines.length; i++) {
@@ -287,6 +290,7 @@ export class SalesReturnsService {
         savedLines.push(pre.line);
         totalDppRawCents += pre.dppCents;
         totalCostCents += pre.costCents;
+        shortfallCostDifference += pre.shortfallCostDifference;
         continue;
       }
       if (!lineDto.salesInvoiceLineId) {
@@ -355,6 +359,7 @@ export class SalesReturnsService {
         },
         manager,
       );
+      shortfallCostDifference += movement.shortfallSettlement.costDifference;
 
       const line = await manager.save(
         SalesReturnLine,
@@ -518,6 +523,15 @@ export class SalesReturnsService {
         description: `HPP retur penjualan ${returnNumber}`,
       });
     }
+
+    journalLines.push(
+      ...(await buildShortfallAdjustmentLines(
+        shortfallCostDifference,
+        this.accountResolverService,
+        manager,
+        `retur penjualan ${returnNumber}`,
+      )),
+    );
 
     return { savedLines, journalLines };
   }
@@ -1000,7 +1014,12 @@ export class SalesReturnsService {
     targetWarehouseId: string;
     userId: string;
     manager: EntityManager;
-  }): Promise<{ line: SalesReturnLine; dppCents: number; costCents: number }> {
+  }): Promise<{
+    line: SalesReturnLine;
+    dppCents: number;
+    costCents: number;
+    shortfallCostDifference: number;
+  }> {
     const { lineDto, manager } = params;
     if (
       lineDto.salesInvoiceLineId ||
@@ -1066,7 +1085,12 @@ export class SalesReturnsService {
         stockMovementId: movement.id,
       }),
     );
-    return { line, dppCents, costCents };
+    return {
+      line,
+      dppCents,
+      costCents,
+      shortfallCostDifference: movement.shortfallSettlement.costDifference,
+    };
   }
 
   private validateSettlement(dto: CreateSalesReturnDto): void {

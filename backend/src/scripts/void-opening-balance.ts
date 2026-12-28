@@ -654,6 +654,15 @@ async function recordNewLots(
       },
       manager,
     );
+    // E2: koreksi hanya untuk lot yang belum terpakai sama sekali, jadi di
+    // gudang ini tidak mungkin ada stok minus yang terbuka (barang masuk
+    // selalu menutupnya). Kalau tetap terjadi, jurnal koreksi di bawah tidak
+    // memuat penyesuaian HPP-nya — tolak, jangan diam-diam.
+    if (movement.shortfallSettlement.qty > 0) {
+      throw new Error(
+        `Lot baru ${product.code} menutup stok minus ${movement.shortfallSettlement.qty} ${product.base_unit} — koreksi saldo awal tidak bisa dipakai di sini, hubungi developer.`,
+      );
+    }
     ids.push(movement.id);
   }
   return ids;

@@ -150,6 +150,39 @@ describe('ProductsService', () => {
     expect(updated.code).toBe(product.code);
   });
 
+  it('menolak ubah isi per dus / base unit produk yang sudah dipakai transaksi; konversi identik & produk belum dipakai tetap boleh', async () => {
+    const product = await service.create({
+      brandId,
+      keterangan: 'Konversi Terkunci',
+      baseUnit: 'PCS',
+      unitConversions: [{ unitName: 'DUS', qtyInBaseUnit: 576, level: 1 }],
+    });
+
+    // Belum dipakai -> boleh diubah.
+    const changed = await service.update(product.id, {
+      unitConversions: [{ unitName: 'DUS', qtyInBaseUnit: 600, level: 1 }],
+    });
+    expect(Number(changed.unitConversions[0].qtyInBaseUnit)).toBe(600);
+
+    await service.lockCode(product.id);
+
+    await expect(
+      service.update(product.id, {
+        unitConversions: [{ unitName: 'DUS', qtyInBaseUnit: 720, level: 1 }],
+      }),
+    ).rejects.toThrow(/buat produk baru/);
+    await expect(
+      service.update(product.id, { baseUnit: 'RENCENG' }),
+    ).rejects.toThrow(BadRequestException);
+
+    // Form edit mengirim ulang konversi yang sama (beda huruf besar/kecil) -> tetap boleh.
+    const same = await service.update(product.id, {
+      keterangan: 'Konversi Terkunci Revisi',
+      unitConversions: [{ unitName: 'dus', qtyInBaseUnit: 600, level: 1 }],
+    });
+    expect(same.keterangan).toBe('Konversi Terkunci Revisi');
+  });
+
   it('getStockBalance menjumlahkan hanya gudang STORE, mengabaikan BAD_STOCK', async () => {
     const product = await service.create({
       brandId,

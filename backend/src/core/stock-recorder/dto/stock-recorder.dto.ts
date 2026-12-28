@@ -88,6 +88,24 @@ export interface TransferDto {
   supplierId?: string | null;
 }
 
+/**
+ * E2 (28 Des 2026): ringkasan penutupan stok minus oleh satu recordIn().
+ * `costDifference` = Σ qty × (harga lot masuk − harga cadangan yang dulu
+ * dipakai HPP penjualan saat stok minus). Positif = HPP dulu kurang dicatat
+ * → HPP (D) / Persediaan (K); negatif kebalikannya. Pemanggil yang memposting
+ * jurnal WAJIB menambahkan baris ini lewat buildShortfallAdjustmentLines(),
+ * kalau tidak, buku besar Persediaan tidak sama lagi dengan nilai lot.
+ */
+export interface ShortfallSettlementSummary {
+  qty: number;
+  costDifference: number;
+}
+
+export type RecordInMovement =
+  import('../../../modules/stock/entities/stock-movement.entity').StockMovement & {
+    shortfallSettlement: ShortfallSettlementSummary;
+  };
+
 export interface TransferResult {
   movementOut: import('../../../modules/stock/entities/stock-movement.entity').StockMovement;
   movementIn: import('../../../modules/stock/entities/stock-movement.entity').StockMovement;

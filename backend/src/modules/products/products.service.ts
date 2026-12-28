@@ -170,6 +170,20 @@ export class ProductsService {
       validateUnitConversions(baseUnit, dto.unitConversions);
     }
 
+    // Satuan dikunci begitu produk dipakai transaksi (keputusan 28 Des 2026,
+    // kasus Royco renceng 576 -> 720): qty transaksi lama tersimpan dalam
+    // satuan dasar, jadi mengubah isi per dus diam-diam membuat stok, riwayat
+    // harga per DUS, dan batas jual-rugi (§2.17) salah tanpa error apa pun.
+    // Kemasan baru = produk baru.
+    if (
+      this.unitsChanged(existing, baseUnit, dto) &&
+      (await this.isUsedInTransactions(existing))
+    ) {
+      throw new BadRequestException(
+        'Satuan atau isi per satuan produk ini tidak bisa diubah karena produk sudah dipakai di transaksi. Kalau kemasannya berubah (mis. isi per dus berbeda), buat produk baru untuk kemasan baru.',
+      );
+    }
+
     if (
       dto.code !== undefined &&
       dto.code !== existing.code &&
@@ -239,6 +253,48 @@ export class ProductsService {
       }
       return result;
     });
+  }
+
+  /** Base unit atau daftar konversi (nama, isi, level) berbeda dari yang tersimpan. */
+  private unitsChanged(
+    existing: Product,
+    baseUnit: string,
+    dto: UpdateProductDto,
+  ): boolean {
+    if (
+      baseUnit.trim().toUpperCase() !== existing.baseUnit.trim().toUpperCase()
+    ) {
+      return true;
+    }
+    if (!dto.unitConversions) return false;
+    const normalize = (
+      rows: {
+        unitName: string;
+        qtyInBaseUnit: number | string;
+        level: number;
+      }[],
+    ) =>
+      rows
+        .map(
+          (c) =>
+            `${c.level}|${c.unitName.trim().toUpperCase()}|${Number(c.qtyInBaseUnit).toFixed(4)}`,
+        )
+        .sort()
+        .join(';');
+    return (
+      normalize(dto.unitConversions) !==
+      normalize(existing.unitConversions ?? [])
+    );
+  }
+
+  /** Sudah tersentuh transaksi: kode terkunci, atau ada movement stok. */
+  private async isUsedInTransactions(existing: Product): Promise<boolean> {
+    if (existing.isCodeLocked) return true;
+    const rows: { exists: boolean }[] = await this.dataSource.query(
+      `SELECT EXISTS (SELECT 1 FROM stock_movements WHERE product_id = $1) AS exists`,
+      [existing.id],
+    );
+    return rows[0]?.exists === true;
   }
 
   /**
