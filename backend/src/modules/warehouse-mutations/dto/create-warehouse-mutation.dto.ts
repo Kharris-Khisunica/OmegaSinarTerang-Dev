@@ -65,6 +65,14 @@ export class CreateWarehouseMutationDto {
   @IsUUID()
   salesInvoiceId?: string;
 
+  // Input Barang Rusak (14 Des 2026): supplier asal barang, HANYA untuk
+  // STORE -> BAD_STOCK. Diisi -> stok diambil dari lot supplier ini atau lot
+  // tanpa supplier (stok saldo awal), dan lot BS-nya diberi supplier ini
+  // supaya muncul di Retur Pembelian. Kosong -> FIFO biasa.
+  @IsOptional()
+  @IsUUID()
+  supplierId?: string;
+
   @IsOptional()
   @IsString()
   notes?: string;

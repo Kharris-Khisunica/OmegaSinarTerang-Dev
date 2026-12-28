@@ -1,5 +1,6 @@
 // Kalkulasi LIVE untuk preview form Retur Pembelian (Hari 16) SEBELUM submit.
-// `agreedAmount` di sini identik dengan backend (qtyInput * agreedUnitPrice,
+// `agreedAmount` di sini identik dengan backend (nilai total baris kalau
+// diketik, selain itu qtyInput * agreedUnitPrice,
 // backend/src/modules/purchase-returns/purchase-returns.service.ts).
 //
 // `estimatedDifference`/`estimatedCostBasis` BUKAN cermin backend — backend
@@ -14,6 +15,8 @@
 export interface PurchaseReturnCalcLineInput {
   qtyInput: number
   agreedUnitPrice: number | undefined
+  /** Nilai retur TOTAL baris (diketik operator) — menang atas qty x harga satuan. */
+  agreedAmount?: number
   fifoNextUnitCost: number
 }
 
@@ -35,7 +38,9 @@ export function calculatePurchaseReturn(lines: PurchaseReturnCalcLineInput[]): P
   const costBasisCents: number[] = []
 
   for (const line of lines) {
-    const agreedC = toCents(line.qtyInput * (line.agreedUnitPrice ?? 0))
+    const agreedC = line.agreedAmount !== undefined
+      ? toCents(line.agreedAmount)
+      : toCents(line.qtyInput * (line.agreedUnitPrice ?? 0))
     const costC = toCents(line.qtyInput * line.fifoNextUnitCost)
     agreedCents.push(agreedC)
     costBasisCents.push(costC)

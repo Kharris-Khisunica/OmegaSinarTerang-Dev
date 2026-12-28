@@ -664,6 +664,35 @@ describe('PurchaseReturnsService', () => {
     expect(Number(result.lines[0].qtyBaseUnit)).toBe(9); // identik, tanpa konversi
   });
 
+  it('agreedAmount (total baris) dipakai apa adanya: 30 pcs total 271.500 -> nilai baris & subtotal 271.500, harga satuan info = 9.050', async () => {
+    const supplierId = await createTestSupplier();
+    const productId = await createTestProduct('Produk Total Baris', []);
+    await seedBadStockLot(productId, supplierId, 30, 9052.8);
+
+    const dto: CreatePurchaseReturnDto = {
+      supplierId,
+      returnDate: isoTodayMinus(0),
+      unitMode: PurchaseReturnUnitMode.KECIL,
+      settlementType: PurchaseReturnSettlementType.REDUCE_INVOICE,
+      // agreedUnitPrice yang dikirim diabaikan kalau agreedAmount diisi.
+      lines: [
+        {
+          productId,
+          qtyInput: 30,
+          agreedUnitPrice: 9052.8,
+          agreedAmount: 271500,
+        },
+      ],
+    };
+
+    const result = await service.create(dto, masterUser);
+    createdReturnIds.push(result.purchaseReturn.id);
+
+    expect(Number(result.lines[0].agreedAmount)).toBe(271500);
+    expect(Number(result.lines[0].agreedUnitPrice)).toBe(9050);
+    expect(Number(result.purchaseReturn.subtotalAgreedAmount)).toBe(271500);
+  });
+
   it('settlementType=CASH dengan cashAccountId valid -> jurnal debit ke akun kas itu, bukan Hutang Usaha', async () => {
     const supplierId = await createTestSupplier();
     const productId = await createTestProduct('Produk Cash Sukses', []);

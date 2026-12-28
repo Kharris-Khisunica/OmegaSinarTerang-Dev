@@ -65,6 +65,8 @@ export const navigationGroups: NavSection[] = [
       // PANDUAN_UI.md §4.1: "... Retur Penjualan · Surat Jalan · Pembelian ...".
       { label: 'Surat Jalan', icon: 'i-lucide-truck', to: '/penjualan/surat-jalan', roles: ['MASTER', 'OPERATOR'] },
       { label: 'Mutasi Gudang', icon: 'i-lucide-arrow-left-right', to: '/gudang/mutasi', roles: ['MASTER', 'OPERATOR'] },
+      // Jalan pintas Mutasi Gudang STORE -> BAD_STOCK + supplier asal (14 Des 2026).
+      { label: 'Input Barang Rusak', icon: 'i-lucide-package-x', to: '/gudang/mutasi?rusak=1', roles: ['MASTER', 'OPERATOR'] },
       { label: 'Faktur Pembelian', icon: 'i-lucide-shopping-cart', to: '/pembelian/faktur', roles: ['MASTER', 'OPERATOR'] },
       { label: 'Retur Pembelian', icon: 'i-lucide-undo-2', to: '/pembelian/retur', roles: ['MASTER', 'OPERATOR'] }
     ]

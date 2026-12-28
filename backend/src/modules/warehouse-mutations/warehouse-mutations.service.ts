@@ -95,6 +95,11 @@ export class WarehouseMutationsService {
         'Isi persis satu dari customerId (mutasi titipan) atau toWarehouseId (mutasi STORE<->BAD_STOCK).',
       );
     }
+    if (dto.supplierId && hasCustomer) {
+      throw new BadRequestException(
+        'Supplier hanya bisa diisi untuk mutasi barang rusak (Toko -> Bad Stock).',
+      );
+    }
     // Diperiksa juga di sini (bukan hanya @ValidateIf di DTO) — pola sama
     // pemeriksaan di atas, supaya pemanggil yang melewati ValidationPipe
     // (mis. test yang memanggil service langsung) tetap mendapat 400, bukan
@@ -128,6 +133,22 @@ export class WarehouseMutationsService {
     // murah (tanpa membuka transaction, tanpa membakar nomor GD).
     const toWarehouse = await this.findWarehouseOrThrow(dto.toWarehouseId!);
     const direction = this.resolveTransferDirection(fromWarehouse, toWarehouse);
+    if (dto.supplierId) {
+      if (direction !== 'STORE_TO_BS') {
+        throw new BadRequestException(
+          'Supplier hanya bisa diisi untuk mutasi barang rusak (Toko -> Bad Stock).',
+        );
+      }
+      const supplierRows: { id: string }[] = await this.dataSource.query(
+        `SELECT id FROM suppliers WHERE id = $1 AND is_active = true`,
+        [dto.supplierId],
+      );
+      if (supplierRows.length === 0) {
+        throw new BadRequestException(
+          'Supplier tidak ditemukan atau tidak aktif.',
+        );
+      }
+    }
 
     if (direction === 'BS_TO_STORE' && !authorizationRequestId) {
       // WAJIB tanpa `manager` — kalau dipanggil di dalam transaction dokumen,
@@ -509,6 +530,7 @@ export class WarehouseMutationsService {
         mutationType: WarehouseMutationType.TRANSFER,
         fromWarehouseId: fromWarehouse.id,
         toWarehouseId: toWarehouse.id,
+        supplierId: dto.supplierId ?? null,
         notes: dto.notes ?? null,
         postingStatus: WarehouseMutationPostingStatus.POSTED,
         printStatus: WarehouseMutationPrintStatus.NOT_PRINTED,
@@ -530,6 +552,7 @@ export class WarehouseMutationsService {
           sourceType: 'WAREHOUSE_MUTATION',
           sourceId: mutation.id,
           createdBy: user.sub,
+          supplierId: dto.supplierId ?? null,
         },
         manager,
       );

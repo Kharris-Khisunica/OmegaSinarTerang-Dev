@@ -251,7 +251,17 @@ export class StockRecorderService {
       dto.fromWarehouseId,
       dto.qtyBaseUnit,
       manager,
+      dto.supplierId ?? undefined,
+      true,
     );
+    if (dto.supplierId && shortfallQty > 0) {
+      // Barang rusak ber-supplier wajib berasal dari lot nyata: porsi stok
+      // minus tidak punya asal, jadi tidak boleh diberi supplier.
+      const available = Number((dto.qtyBaseUnit - shortfallQty).toFixed(4));
+      throw new BadRequestException(
+        `Stok produk ini di gudang asal dari supplier terpilih (termasuk stok saldo awal tanpa supplier) hanya ${available} satuan dasar, kurang ${shortfallQty} dari yang diminta. Periksa supplier atau qty.`,
+      );
+    }
 
     let totalCost = lotCost;
     let fallbackUnitCost = 0;
@@ -296,7 +306,7 @@ export class StockRecorderService {
         qtyIn: portion.qty.toFixed(4),
         qtyRemaining: portion.qty.toFixed(4),
         unitCost: portion.unitCost.toFixed(4),
-        supplierId: portion.supplierId,
+        supplierId: dto.supplierId ?? portion.supplierId,
         sourceType: dto.sourceType,
         sourceId: dto.sourceId ?? null,
         // Hygiene saja — reverseIn() menolak movement TRANSFER secara
@@ -732,12 +742,17 @@ export class StockRecorderService {
     qtyNeeded: number,
     manager: EntityManager,
     supplierId?: string,
+    includeUnassigned = false,
   ): Promise<FifoConsumeResult> {
     const params: unknown[] = [productId, warehouseId];
     let supplierFilter = '';
     if (supplierId) {
       params.push(supplierId);
-      supplierFilter = ` AND supplier_id = $${params.length}`;
+      // includeUnassigned: lot tanpa supplier (saldo awal, retur pelanggan)
+      // ikut dihitung milik supplier ini — dipakai Input Barang Rusak.
+      supplierFilter = includeUnassigned
+        ? ` AND (supplier_id = $${params.length} OR supplier_id IS NULL)`
+        : ` AND supplier_id = $${params.length}`;
     }
     const lots: {
       id: string;

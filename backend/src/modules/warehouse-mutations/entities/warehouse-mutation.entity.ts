@@ -57,6 +57,11 @@ export class WarehouseMutation {
   @Column({ name: 'sales_invoice_id', type: 'uuid', nullable: true })
   salesInvoiceId: string | null;
 
+  // Supplier asal barang rusak (Input Barang Rusak, 14 Des 2026). Hanya untuk
+  // TRANSFER STORE -> BAD_STOCK; lot BS hasil mutasi ini memakai supplier ini.
+  @Column({ name: 'supplier_id', type: 'uuid', nullable: true })
+  supplierId: string | null;
+
   @Column({ type: 'text', nullable: true })
   notes: string | null;
 

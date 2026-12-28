@@ -32,6 +32,7 @@ interface MutationLine {
 }
 interface MutationDetail extends MutationRow {
   notes: string | null
+  supplierId: string | null
   lines: MutationLine[]
 }
 interface WarehouseOption {
@@ -40,6 +41,7 @@ interface WarehouseOption {
   warehouseType: 'STORE' | 'TITIPAN_PELANGGAN' | 'BAD_STOCK'
   customerId: string | null
   isActive: boolean
+  isDefault: boolean
 }
 interface CustomerOption {
   id: string
@@ -85,6 +87,7 @@ const { format: rupiah } = useRupiah()
 const { format: qtyFmt } = useQty()
 const { withStepUp } = useStepUp()
 const { loadProductMap, loadCustomerMap } = useWarehouseMutationLookups()
+const { loadSupplierMap } = usePurchaseReturnLookups()
 
 // dd-MM-yyyy (PANDUAN_UI.md §10) -- formatDate() bersama dipakai seluruh app
 // dengan pemisah "/" (konvensi lama, di luar lingkup 10 berkas Hari 16B untuk
@@ -105,16 +108,22 @@ const productMap = ref<Map<string, ProductLookup>>(new Map())
 const warehouses = ref<WarehouseOption[]>([])
 const warehouseNameById = ref<Map<string, { name: string, customerId: string | null }>>(new Map())
 const customerMap = ref<Map<string, CustomerOption>>(new Map())
+const supplierOptions = ref<SelectOption[]>([])
+const supplierNameById = ref<Map<string, string>>(new Map())
 const loadingOptions = ref(true)
 
 async function loadAllOptions() {
   loadingOptions.value = true
   try {
-    const [products, wh, customers] = await Promise.all([
+    const [products, wh, customers, suppliers] = await Promise.all([
       loadProductMap(),
       api.get<{ data: WarehouseOption[] }>('/warehouses', { limit: 200 }),
-      loadCustomerMap()
+      loadCustomerMap(),
+      loadSupplierMap()
     ])
+    const activeSuppliers = [...suppliers.values()].filter(s => (s as { isActive?: boolean }).isActive !== false)
+    supplierOptions.value = activeSuppliers.map(s => ({ label: `${s.displayCode} - ${s.name}`, value: s.id }))
+    supplierNameById.value = new Map([...suppliers.values()].map(s => [s.id, `${s.displayCode} - ${s.name}`]))
     productMap.value = products
     warehouses.value = wh.data
     warehouseNameById.value = new Map(wh.data.map(w => [w.id, { name: w.name, customerId: w.customerId }]))
@@ -232,7 +241,11 @@ const entriOpen = ref(false)
 const { user: authUser } = useAuth()
 const operatorName = computed(() => authUser.value?.fullName ?? '')
 
-const mode = ref<'TITIPAN' | 'TRANSFER' | null>(null)
+// RUSAK = Input Barang Rusak (14 Des 2026): Transfer STORE -> BAD_STOCK
+// dengan gudang terisi otomatis + supplier asal opsional. Tetap dokumen GD
+// yang sama lewat POST /warehouse-mutations.
+const mode = ref<'TITIPAN' | 'TRANSFER' | 'RUSAK' | null>(null)
+const supplierId = ref<string | undefined>(undefined)
 const mutationDate = ref<string>(new Date().toISOString().slice(0, 10))
 const customerId = ref<string | undefined>(undefined)
 // Paket R8 K7 -- satu dokumen mutasi titipan merujuk tepat satu faktur.
@@ -252,6 +265,7 @@ const draftData = computed(() => ({
   mode: mode.value, mutationDate: mutationDate.value, customerId: customerId.value,
   salesInvoiceId: salesInvoiceId.value,
   fromWarehouseId: fromWarehouseId.value, toWarehouseId: toWarehouseId.value,
+  supplierId: supplierId.value,
   notes: notes.value, lines: lines.value
 }))
 let entriSnapshot = JSON.stringify(draftData.value)
@@ -267,24 +281,41 @@ function resetEntriForm() {
   selectedFakturLineId.value = undefined
   fromWarehouseId.value = undefined
   toWarehouseId.value = undefined
+  supplierId.value = undefined
   notes.value = ''
   lines.value = []
   entriSnapshot = JSON.stringify(draftData.value)
 }
 
+// Gudang default dulu -- sama dengan yang dipakai Faktur Pembelian / Retur
+// Pembelian di backend (resolve*Warehouse: is_default, lalu aktif mana pun).
+// Tanpa ini barang rusak bisa masuk gudang BS lain yang tidak dibaca Retur
+// Pembelian.
+function defaultWarehouseOf(type: 'STORE' | 'BAD_STOCK') {
+  const active = warehouses.value.filter(w => w.isActive && w.warehouseType === type)
+  return active.find(w => w.isDefault) ?? active[0]
+}
+const storeWarehouse = computed(() => defaultWarehouseOf('STORE'))
+const badStockWarehouse = computed(() => defaultWarehouseOf('BAD_STOCK'))
+
 // Jenis mutasi hanya boleh salah satu -- ganti jenis membuang isian jenis
 // lain dan baris yang sudah dientri, supaya tidak ada state tersembunyi dari
 // mode sebelumnya yang ikut terkirim (mis. salesInvoiceId TITIPAN lama masih
 // nempel saat operator berpindah ke TRANSFER).
-function selectMode(next: 'TITIPAN' | 'TRANSFER') {
+function selectMode(next: 'TITIPAN' | 'TRANSFER' | 'RUSAK') {
   if (mode.value === next) return
   mode.value = next
   lines.value = []
   selectedLine.value = null
+  supplierId.value = undefined
   if (next === 'TITIPAN') {
     fromWarehouseId.value = undefined
     toWarehouseId.value = undefined
   } else {
+    if (next === 'RUSAK') {
+      fromWarehouseId.value = storeWarehouse.value?.id
+      toWarehouseId.value = badStockWarehouse.value?.id
+    }
     customerId.value = undefined
     salesInvoiceId.value = undefined
     fakturOptions.value = []
@@ -330,6 +361,12 @@ function openEntri() {
   resetEntriForm()
   entriOpen.value = true
 }
+function openBarangRusak() {
+  resetEntriForm()
+  selectMode('RUSAK')
+  entriSnapshot = JSON.stringify(draftData.value)
+  entriOpen.value = true
+}
 function restoreDraft(d: unknown) {
   const draft = d as typeof draftData.value
   mode.value = draft.mode
@@ -338,6 +375,7 @@ function restoreDraft(d: unknown) {
   salesInvoiceId.value = draft.salesInvoiceId
   fromWarehouseId.value = draft.fromWarehouseId
   toWarehouseId.value = draft.toWarehouseId
+  supplierId.value = draft.supplierId
   notes.value = draft.notes
   lines.value = draft.lines
   // fakturOptions/fakturLines TIDAK ikut tersimpan di draft (ephemeral,
@@ -569,6 +607,9 @@ function validate(): string | null {
     if (!customerId.value) return 'Pilih pelanggan.'
     if (!salesInvoiceId.value) return 'Pilih faktur penjualan.'
   }
+  if (mode.value === 'RUSAK' && (!fromWarehouseId.value || !toWarehouseId.value)) {
+    return 'Gudang Toko atau Bad Stock aktif tidak ditemukan — periksa data gudang.'
+  }
   if (mode.value === 'TRANSFER') {
     if (!fromWarehouseId.value || !toWarehouseId.value) return 'Pilih gudang asal dan tujuan.'
     if (direction.value === 'INVALID') {
@@ -593,6 +634,7 @@ function buildPayload(): Record<string, unknown> {
   } else {
     payload.fromWarehouseId = fromWarehouseId.value
     payload.toWarehouseId = toWarehouseId.value
+    if (mode.value === 'RUSAK' && supplierId.value) payload.supplierId = supplierId.value
   }
   return payload
 }
@@ -632,9 +674,18 @@ async function submit() {
   }
 }
 
+// Dibaca SAAT setup: DataTable menulis ulang query URL (page/sortBy) begitu
+// dimuat, jadi ?rusak=1 sudah hilang saat loadAllOptions() selesai.
+const openRusakOnMount = !!route.query.rusak
 onMounted(async () => {
   await loadAllOptions()
   if (props.initialOpen === 'entri') openEntri()
+  else if (openRusakOnMount) openBarangRusak()
+})
+// Menu "Input Barang Rusak" -> /gudang/mutasi?rusak=1, juga saat halaman ini
+// sudah terbuka.
+watch(() => route.query.rusak, (v) => {
+  if (v && !loadingOptions.value) openBarangRusak()
 })
 </script>
 
@@ -662,6 +713,14 @@ onMounted(async () => {
             @click="openEntri"
           >
             Entri
+          </UButton>
+          <UButton
+            icon="i-lucide-package-x"
+            color="warning"
+            variant="subtle"
+            @click="openBarangRusak"
+          >
+            Input Barang Rusak
           </UButton>
           <UButton
             icon="i-lucide-refresh-cw"
@@ -755,6 +814,12 @@ onMounted(async () => {
             <div class="text-sm text-muted">
               {{ ddmmyyyy(detail.mutationDate) }} · {{ warehouseName(detail.fromWarehouseId) }}
               -> {{ warehouseName(detail.toWarehouseId) }}
+            </div>
+            <div
+              v-if="detail.supplierId"
+              class="text-sm"
+            >
+              Supplier asal: {{ supplierNameById.get(detail.supplierId) ?? '-' }}
             </div>
             <div
               v-if="detail.notes"
@@ -862,6 +927,13 @@ onMounted(async () => {
               >
                 Transfer Gudang (STORE &lt;-&gt; BAD_STOCK)
               </UButton>
+              <UButton
+                :color="mode === 'RUSAK' ? 'primary' : 'neutral'"
+                :variant="mode === 'RUSAK' ? 'solid' : 'subtle'"
+                @click="selectMode('RUSAK')"
+              >
+                Barang Rusak (Toko -&gt; Bad Stock)
+              </UButton>
             </UFieldGroup>
           </UFormField>
 
@@ -903,6 +975,20 @@ onMounted(async () => {
               placeholder="Pilih faktur..."
               class="w-full"
               @update:model-value="onFakturChange"
+            />
+          </UFormField>
+
+          <UFormField
+            v-if="mode === 'RUSAK'"
+            label="Supplier Asal"
+            hint="Opsional. Isi supaya barang ini muncul di Retur Pembelian supplier tersebut (stok saldo awal tanpa supplier ikut diambil)."
+          >
+            <UInputMenu
+              v-model="supplierId"
+              value-key="value"
+              :items="supplierOptions"
+              placeholder="Pilih supplier..."
+              class="w-full"
             />
           </UFormField>
 

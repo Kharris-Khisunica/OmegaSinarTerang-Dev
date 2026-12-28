@@ -80,6 +80,12 @@ export interface TransferDto {
   sourceType: StockSourceType;
   sourceId?: string | null;
   createdBy: string;
+  /**
+   * Opsional (Input Barang Rusak, 14 Des 2026). Diisi -> FIFO hanya dari lot
+   * supplier ini ATAU lot tanpa supplier, stok tidak boleh kurang (400), dan
+   * lot tujuan diberi supplier ini.
+   */
+  supplierId?: string | null;
 }
 
 export interface TransferResult {

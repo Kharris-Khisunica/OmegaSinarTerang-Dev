@@ -257,9 +257,16 @@ export class PurchaseReturnsService {
         manager,
       );
 
-      const agreedAmountCents = toCents(
-        ctx.dto.qtyInput * ctx.dto.agreedUnitPrice,
-      );
+      // agreedAmount (total baris) menang atas harga satuan x qty kalau
+      // diisi — nilai yang benar-benar disepakati dengan supplier.
+      const agreedAmountCents =
+        ctx.dto.agreedAmount !== undefined && ctx.dto.agreedAmount !== null
+          ? toCents(ctx.dto.agreedAmount)
+          : toCents(ctx.dto.qtyInput * ctx.dto.agreedUnitPrice);
+      const agreedUnitPrice =
+        ctx.dto.agreedAmount !== undefined && ctx.dto.agreedAmount !== null
+          ? fromCents(agreedAmountCents) / ctx.dto.qtyInput
+          : ctx.dto.agreedUnitPrice;
       const costBasisCents = toCents(recordOutResult.totalCost);
       totalAgreedCents += agreedAmountCents;
       totalCostBasisCents += costBasisCents;
@@ -272,7 +279,7 @@ export class PurchaseReturnsService {
           productId: ctx.product.id,
           qtyInput: ctx.dto.qtyInput.toFixed(4),
           qtyBaseUnit: ctx.qtyBaseUnit.toFixed(4),
-          agreedUnitPrice: ctx.dto.agreedUnitPrice.toFixed(2),
+          agreedUnitPrice: agreedUnitPrice.toFixed(2),
           agreedAmount: fromCents(agreedAmountCents).toFixed(2),
           costBasisUnitCost: (
             recordOutResult.totalCost / ctx.qtyBaseUnit

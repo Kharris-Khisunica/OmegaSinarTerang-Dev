@@ -346,7 +346,7 @@ async function submitVoid() {
     <UModal
       v-model:open="closeOpen"
       title="Tutup Kas Harian"
-      :description="`Tanggal ${date}. Dua Pindah Buku Kas akan diterbitkan; nominal dihitung ulang dari buku besar saat disimpan.`"
+      :description="`Tanggal ${formatDate(date)}. Dua Pindah Buku Kas akan diterbitkan; nominal dihitung ulang dari buku besar saat disimpan.`"
     >
       <template #body>
         <div

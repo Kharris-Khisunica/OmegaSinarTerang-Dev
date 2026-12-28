@@ -34,6 +34,8 @@ interface CandidateRow extends Record<string, unknown> {
   checked: boolean
   qtyInput: number | undefined
   agreedUnitPrice: number | undefined
+  /** Nilai retur TOTAL baris kalau operator mengetik total (keluhan klien 13 Des). */
+  agreedTotal: number | undefined
 }
 interface SavedLine {
   id: string
@@ -154,7 +156,7 @@ const formMode = ref<'entri' | 'ubah'>('entri')
 const revisingReturnId = ref<string | null>(null)
 const revisingReturnNumber = ref('')
 const reviseReason = ref('')
-interface RevisingLine { productId: string, qtyInput: number, qtyBaseUnit: number, agreedUnitPrice: number, costBasisUnitCost: number }
+interface RevisingLine { productId: string, qtyInput: number, qtyBaseUnit: number, agreedUnitPrice: number, agreedAmount: number, costBasisUnitCost: number }
 let pendingReviseLines: RevisingLine[] | null = null
 
 const supplierId = ref<string | undefined>(undefined)
@@ -210,7 +212,7 @@ interface ReturnForRevise {
   cashAccountId: string | null
   notes: string | null
   postingStatus: 'POSTED' | 'VOIDED'
-  lines: { productId: string, qtyInput: string, qtyBaseUnit: string, agreedUnitPrice: string, costBasisUnitCost: string }[]
+  lines: { productId: string, qtyInput: string, qtyBaseUnit: string, agreedUnitPrice: string, agreedAmount: string, costBasisUnitCost: string }[]
 }
 async function openRevise(returnId: string, reason: string) {
   resetEntriForm()
@@ -234,6 +236,7 @@ async function openRevise(returnId: string, reason: string) {
       qtyInput: Number(l.qtyInput),
       qtyBaseUnit: Number(l.qtyBaseUnit),
       agreedUnitPrice: Number(l.agreedUnitPrice),
+      agreedAmount: Number(l.agreedAmount),
       costBasisUnitCost: Number(l.costBasisUnitCost)
     }))
     supplierId.value = ret.supplierId
@@ -274,7 +277,7 @@ watch(supplierId, async (id) => {
   loadingCandidates.value = true
   try {
     const rows = await findBadStockLots(id)
-    candidates.value = rows.map(r => ({ ...r, checked: false, qtyInput: undefined, agreedUnitPrice: undefined }))
+    candidates.value = rows.map(r => ({ ...r, checked: false, qtyInput: undefined, agreedUnitPrice: undefined, agreedTotal: undefined }))
     // Mode Ubah: barang yang dikeluarkan retur ini sendiri dikembalikan ke
     // "Tersedia" (backend membalik stoknya dulu saat revisi), lalu baris
     // retur dicentang + diisi. Produk yang stok BS-nya kini 0 tetap muncul.
@@ -289,7 +292,8 @@ watch(supplierId, async (id) => {
             fifoNextUnitCost: pl.costBasisUnitCost,
             checked: false,
             qtyInput: undefined,
-            agreedUnitPrice: undefined
+            agreedUnitPrice: undefined,
+            agreedTotal: undefined
           }
           candidates.value.push(row)
         }
@@ -297,6 +301,9 @@ watch(supplierId, async (id) => {
         row.checked = true
         row.qtyInput = pl.qtyInput
         row.agreedUnitPrice = pl.agreedUnitPrice
+        // Nilai baris tersimpan dipertahankan persis (tidak dihitung ulang
+        // dari harga satuan yang sudah dibulatkan).
+        row.agreedTotal = pl.agreedAmount
       }
       pendingReviseLines = null
     }
@@ -349,6 +356,7 @@ const calc = computed(() => calculatePurchaseReturn(
   checkedRows.value.map(r => ({
     qtyInput: r.qtyInput ?? 0,
     agreedUnitPrice: r.agreedUnitPrice,
+    agreedAmount: r.agreedTotal,
     fifoNextUnitCost: costInMode(r) ?? 0
   }))
 ))
@@ -392,8 +400,35 @@ const candidateColumns: Column<CandidateRow>[] = [
   },
   { key: 'qtyInput', label: 'Qty Retur', slot: 'qtyCell' },
   { key: 'agreedUnitPrice', label: 'Nilai Retur / Satuan', slot: 'priceCell' },
+  { key: 'agreedTotal', label: 'Nilai Retur Total', slot: 'totalCell' },
   { key: 'estimatedDifference', label: 'Selisih (Estimasi)', align: 'right', slot: 'diffCell' }
 ]
+
+// Nilai retur bisa diketik per satuan ATAU total baris (keluhan klien 13 Des:
+// supplier menyepakati total, mis. 2 dus 6 pcs = Rp 271.500, yang tidak bisa
+// dicapai harga satuan x qty tanpa selisih pembulatan). Yang terakhir diketik
+// yang berlaku; kolom lainnya hanya menampilkan turunannya.
+function round2(v: number): number {
+  return Math.round(v * 100) / 100
+}
+function unitPriceShown(row: CandidateRow): number | undefined {
+  const qty = row.qtyInput ?? 0
+  if (row.agreedTotal !== undefined && qty > 0) return Math.max(0.01, round2(row.agreedTotal / qty))
+  return row.agreedUnitPrice
+}
+function totalShown(row: CandidateRow): number | undefined {
+  if (row.agreedTotal !== undefined) return row.agreedTotal
+  const qty = row.qtyInput ?? 0
+  return qty > 0 && row.agreedUnitPrice ? round2(qty * row.agreedUnitPrice) : undefined
+}
+function onUnitPriceInput(row: CandidateRow, v: number | undefined) {
+  row.agreedUnitPrice = v
+  row.agreedTotal = undefined
+}
+function onTotalInput(row: CandidateRow, v: number | undefined) {
+  row.agreedTotal = v ? v : undefined
+  if (row.agreedTotal === undefined) row.agreedUnitPrice = undefined
+}
 
 // ---- Validasi & submit ------------------------------------------------------
 function validate(): string | null {
@@ -404,7 +439,7 @@ function validate(): string | null {
   if (checkedRows.value.length === 0) return 'Centang minimal satu barang untuk diretur.'
   for (const [i, row] of checkedRows.value.entries()) {
     if (!((row.qtyInput ?? 0) > 0)) return `Baris ${i + 1}: qty wajib diisi lebih dari 0.`
-    if (!((row.agreedUnitPrice ?? 0) > 0)) return `Baris ${i + 1}: nilai retur wajib diisi lebih dari 0.`
+    if (!((row.agreedTotal ?? row.agreedUnitPrice ?? 0) > 0)) return `Baris ${i + 1}: nilai retur wajib diisi lebih dari 0.`
   }
   return null
 }
@@ -420,7 +455,10 @@ function buildPayload(): Record<string, unknown> {
     lines: checkedRows.value.map(r => ({
       productId: r.productId,
       qtyInput: r.qtyInput,
-      agreedUnitPrice: r.agreedUnitPrice
+      // Total diketik -> backend memakai agreedAmount apa adanya dan
+      // menghitung ulang harga satuannya sendiri.
+      agreedUnitPrice: unitPriceShown(r),
+      agreedAmount: r.agreedTotal
     }))
   }
 }
@@ -767,10 +805,25 @@ onMounted(async () => {
             <template #priceCell="{ row }">
               <MoneyInput
                 v-if="(row as unknown as CandidateRow).checked"
-                v-model="(row as unknown as CandidateRow).agreedUnitPrice"
+                :model-value="unitPriceShown(row as unknown as CandidateRow)"
                 placeholder="0"
                 :min="0"
                 class="w-32"
+                @update:model-value="v => onUnitPriceInput(row as unknown as CandidateRow, v)"
+              />
+              <span
+                v-else
+                class="text-muted"
+              >-</span>
+            </template>
+            <template #totalCell="{ row }">
+              <MoneyInput
+                v-if="(row as unknown as CandidateRow).checked"
+                :model-value="totalShown(row as unknown as CandidateRow)"
+                placeholder="0"
+                :min="0"
+                class="w-36"
+                @update:model-value="v => onTotalInput(row as unknown as CandidateRow, v)"
               />
               <span
                 v-else

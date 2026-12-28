@@ -1,4 +1,4 @@
-import { HttpException } from '@nestjs/common';
+import { BadRequestException, HttpException } from '@nestjs/common';
 import * as bcrypt from 'bcrypt';
 import { DataSource } from 'typeorm';
 import { Role } from '../../common/enums/role.enum';
@@ -55,6 +55,7 @@ describe('WarehouseMutationsService', () => {
   let supervisorUserId: string;
   let brandId: string;
   let supplierId: string;
+  const extraSupplierIds: string[] = [];
   let customerId: string;
   let customerOtherId: string;
   let storeWarehouseId: string;
@@ -324,7 +325,9 @@ describe('WarehouseMutationsService', () => {
     await dataSource.query('DELETE FROM customers WHERE id = ANY($1)', [
       [customerId, customerOtherId],
     ]);
-    await dataSource.query('DELETE FROM suppliers WHERE id = $1', [supplierId]);
+    await dataSource.query('DELETE FROM suppliers WHERE id = ANY($1)', [
+      [supplierId, ...extraSupplierIds],
+    ]);
     await dataSource.query('DELETE FROM brands WHERE id = $1', [brandId]);
     await dataSource.query('DELETE FROM audit_logs WHERE user_id = ANY($1)', [
       [masterUserId, operatorUserId, supervisorUserId],
@@ -703,6 +706,104 @@ describe('WarehouseMutationsService', () => {
         [productId],
       ),
     );
+  });
+
+  it('Input Barang Rusak: STORE -> BAD_STOCK ber-supplier mengambil lot supplier itu + lot tanpa supplier saja, lot BS diberi supplier itu; kurang -> 400; arah lain -> 400', async () => {
+    const productId = await createTestProduct('Produk Barang Rusak Supplier');
+    const otherSupplier = await dataSource.getRepository(Supplier).save(
+      dataSource.getRepository(Supplier).create({
+        displayCode: `SUP-BR-${Date.now()}`,
+        name: `Supplier Uji Barang Rusak ${Date.now()}`,
+        isPkp: false,
+        isActive: true,
+      }),
+    );
+    extraSupplierIds.push(otherSupplier.id);
+    const recorder = new StockRecorderService(dataSource, productsService);
+    const seed = (
+      qty: number,
+      cost: number,
+      date: string,
+      supp: string | null,
+    ) =>
+      dataSource.transaction((manager) =>
+        recorder.recordIn(
+          {
+            productId,
+            warehouseId: storeWarehouseId,
+            qtyBaseUnit: qty,
+            unitCost: cost,
+            lotDate: new Date(date),
+            movementDate: new Date(date),
+            movementType: StockMovementType.PURCHASE,
+            supplierId: supp,
+            sourceType: 'PURCHASE_INVOICE',
+            sourceId: null,
+            createdBy: masterUserId,
+          },
+          manager,
+        ),
+      );
+    // Tertua milik supplier LAIN -> FIFO biasa akan mengambil ini dulu.
+    await seed(20, 800, '2026-07-25', otherSupplier.id);
+    await seed(5, 600, '2026-07-30', null); // stok saldo awal tanpa supplier
+    await seed(10, 700, '2026-08-01', supplierId);
+
+    const result = await service.create(
+      {
+        fromWarehouseId: storeWarehouseId,
+        toWarehouseId: badStockWarehouseId,
+        supplierId,
+        lines: [{ productId, qtyBaseUnit: 12 }],
+      },
+      masterUser,
+      undefined,
+    );
+    createdMutationIds.push(result.mutation.id);
+    expect(result.mutation.supplierId).toBe(supplierId);
+
+    const bsLots: { supplier_id: string | null; qty_remaining: string }[] =
+      await dataSource.query(
+        `SELECT supplier_id, qty_remaining FROM stock_cost_lots WHERE product_id = $1 AND warehouse_id = $2`,
+        [productId, badStockWarehouseId],
+      );
+    expect(bsLots.every((l) => l.supplier_id === supplierId)).toBe(true);
+    expect(bsLots.reduce((sum, l) => sum + Number(l.qty_remaining), 0)).toBe(
+      12,
+    );
+
+    const otherLot: { qty_remaining: string }[] = await dataSource.query(
+      `SELECT qty_remaining FROM stock_cost_lots WHERE product_id = $1 AND warehouse_id = $2 AND supplier_id = $3`,
+      [productId, storeWarehouseId, otherSupplier.id],
+    );
+    expect(Number(otherLot[0].qty_remaining)).toBe(20);
+
+    // Sisa supplier ini + tanpa supplier = 3; minta 4 -> 400, tidak minus.
+    await expect(
+      service.create(
+        {
+          fromWarehouseId: storeWarehouseId,
+          toWarehouseId: badStockWarehouseId,
+          supplierId,
+          lines: [{ productId, qtyBaseUnit: 4 }],
+        },
+        masterUser,
+        undefined,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      service.create(
+        {
+          fromWarehouseId: badStockWarehouseId,
+          toWarehouseId: storeWarehouseId,
+          supplierId,
+          lines: [{ productId, qtyBaseUnit: 1 }],
+        },
+        masterUser,
+        undefined,
+      ),
+    ).rejects.toThrow(BadRequestException);
   });
 
   it('BAD_STOCK -> STORE tanpa authorizationRequestId -> 412; setelah approve + retry -> sukses', async () => {

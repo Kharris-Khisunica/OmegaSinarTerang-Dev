@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer';
-import { IsNumber, IsPositive, IsUUID } from 'class-validator';
+import { IsNumber, IsOptional, IsPositive, IsUUID } from 'class-validator';
 
 // TIDAK ADA unitId di sini dengan sengaja — satuan dikunci di header
 // (CreatePurchaseReturnDto.unitMode), satuan besar produk di-resolve
@@ -23,4 +23,15 @@ export class CreatePurchaseReturnLineDto {
   @IsNumber()
   @IsPositive()
   agreedUnitPrice: number;
+
+  // Opsional (keluhan klien 13 Des 2026): nilai retur TOTAL baris yang
+  // disepakati dengan supplier (mis. 2 dus 6 pcs = Rp 271.500). Diisi ->
+  // dipakai apa adanya sebagai nilai baris, dan agreedUnitPrice dihitung
+  // ulang server-side (agreedAmount / qtyInput, info saja) supaya tidak ada
+  // selisih pembulatan harga satuan x qty.
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @IsPositive()
+  agreedAmount?: number;
 }
