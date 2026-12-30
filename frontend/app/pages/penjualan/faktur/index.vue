@@ -45,6 +45,7 @@ interface EditInvoiceDetail {
   invoiceDiscountAmount: string
   printStatus: PrintStatus
   revisionNumber: number
+  hasDeliveryOrder?: boolean
   lines: EditInvoiceLine[]
 }
 
@@ -256,6 +257,10 @@ const editingInvoiceNumber = ref('')
 const editingPrintStatus = ref<PrintStatus>('NOT_PRINTED')
 const editingRevisionNumber = ref(0)
 const editReasonValue = ref('')
+// 30 Des 2026: faktur yang sudah punya Surat Jalan hanya boleh direvisi
+// harganya (pelanggan menawar saat barang turun) -- backend menolak
+// perubahan lain, di sini field-nya dikunci supaya operator tidak mencoba.
+const editPriceOnly = ref(false)
 const editLoading = ref(false)
 const editLoadError = ref('')
 
@@ -322,6 +327,7 @@ const documentModalRef = ref<{ clearDraft: () => void, forceClose: () => void } 
 
 function openEntri() {
   formMode.value = 'entri'
+  editPriceOnly.value = false
   editingInvoiceId.value = undefined
   resetEntriForm()
   entriOpen.value = true
@@ -343,6 +349,7 @@ async function openEdit(id: string) {
     editingPrintStatus.value = detail.printStatus
     editingRevisionNumber.value = detail.revisionNumber
     editReasonValue.value = props.editReason ?? ''
+    editPriceOnly.value = !!detail.hasDeliveryOrder
 
     customerId.value = detail.customerId
     salesChannel.value = detail.salesChannel
@@ -699,6 +706,7 @@ const lineStockWarningText = computed(() => {
 })
 
 function openLineEntri() {
+  if (editPriceOnly.value) return
   lineDraft.value = newLine()
   lineEditIndex.value = null
   lineDirty.value = false
@@ -716,7 +724,7 @@ function openLineEditSelected() {
   fetchStockBalance(lineDraft.value.productId)
 }
 function removeSelectedLine() {
-  if (!selectedLine.value) return
+  if (!selectedLine.value || editPriceOnly.value) return
   const index = lines.value.indexOf(selectedLine.value as LineRow)
   if (index === -1) return
   lines.value.splice(index, 1)
@@ -737,7 +745,7 @@ function onLineProductChange(rawProductId: string | number | boolean | undefined
 // konfirmasi; Enter di field terakhir modal baris = simpan lalu buka baris
 // kosong berikutnya (hanya saat entri baris baru, bukan saat mengubah).
 function confirmRemoveSelectedLine() {
-  if (selectedLine.value && window.confirm('Hapus baris terpilih?')) removeSelectedLine()
+  if (selectedLine.value && !editPriceOnly.value && window.confirm('Hapus baris terpilih?')) removeSelectedLine()
 }
 function saveLineAndNew() {
   const wasNewLine = lineEditIndex.value === null
@@ -783,6 +791,7 @@ const lineColumns: Column<LineRow & Record<string, unknown>>[] = [
 
 // ---- Validasi & submit ------------------------------------------------------
 function validate(): string | null {
+  if (editPriceOnly.value && !editReasonValue.value.trim()) return 'Alasan revisi wajib diisi.'
   if (!customerId.value) return 'Pilih pelanggan.'
   if (!salesmanId.value) {
     if (salesChannel.value === 'PENGIRIMAN' && !salesOrderId.value) return 'Pilih Sales Order (salesman mengikuti PJ-nya).'
@@ -1118,6 +1127,14 @@ onMounted(async () => {
           :title="`No. Faktur : ${editingInvoiceNumber}`"
           :description="editingRevisionNumber > 0 ? `Sudah direvisi ${editingRevisionNumber}x sebelumnya.` : undefined"
         />
+        <UAlert
+          v-if="editPriceOnly"
+          color="warning"
+          variant="subtle"
+          icon="i-lucide-truck"
+          title="Sudah ada Surat Jalan — hanya harga yang bisa diubah"
+          description="Klik baris lalu Ubah untuk mengganti harganya. Total di Surat Jalan yang sudah dicetak tidak ikut berubah; cetak ulang kalau perlu."
+        />
         <!-- Alasan revisi -- prefill dari dialog "Batal Cetak" (query
              ?reason=), tapi TETAP field yang bisa diisi/diubah langsung di
              sini. Tanpa field terlihat, faktur PRINTED yang reason-nya
@@ -1128,7 +1145,8 @@ onMounted(async () => {
         <UFormField
           v-if="formMode === 'ubah'"
           label="Alasan Revisi"
-          hint="Wajib diisi kalau faktur sudah dicetak."
+          :required="editPriceOnly"
+          :hint="editPriceOnly ? 'Wajib diisi, mis. harga ditawar saat barang turun.' : 'Wajib diisi kalau faktur sudah dicetak.'"
         >
           <UTextarea
             v-model="editReasonValue"
@@ -1175,6 +1193,7 @@ onMounted(async () => {
                 v-model="customerId"
                 value-key="value"
                 :items="customerOptions"
+                :disabled="editPriceOnly"
                 placeholder="Pilih pelanggan..."
                 class="w-full"
               />
@@ -1183,6 +1202,7 @@ onMounted(async () => {
                 color="neutral"
                 variant="subtle"
                 size="sm"
+                :disabled="editPriceOnly"
                 @click="addCustomerOpen = true"
               >
                 Baru
@@ -1218,6 +1238,7 @@ onMounted(async () => {
               <UButton
                 :color="salesChannel === 'TOKO' ? 'primary' : 'neutral'"
                 :variant="salesChannel === 'TOKO' ? 'solid' : 'subtle'"
+                :disabled="editPriceOnly"
                 @click="salesChannel = 'TOKO'"
               >
                 Toko
@@ -1225,6 +1246,7 @@ onMounted(async () => {
               <UButton
                 :color="salesChannel === 'PENGIRIMAN' ? 'primary' : 'neutral'"
                 :variant="salesChannel === 'PENGIRIMAN' ? 'solid' : 'subtle'"
+                :disabled="editPriceOnly"
                 @click="salesChannel = 'PENGIRIMAN'"
               >
                 Pengiriman
@@ -1241,6 +1263,7 @@ onMounted(async () => {
               :model-value="salesOrderId"
               :items="salesOrderOptions"
               :loading="salesOrderLoading"
+              :disabled="editPriceOnly"
               placeholder="Pilih Sales Order..."
               class="w-full"
               @update:model-value="onSalesOrderSelected"
@@ -1265,6 +1288,7 @@ onMounted(async () => {
           >
             <DateInput
               v-model="invoiceDate"
+              :disabled="editPriceOnly"
               class="w-full"
             />
           </UFormField>
@@ -1292,6 +1316,7 @@ onMounted(async () => {
               icon="i-lucide-plus"
               size="xs"
               variant="subtle"
+              :disabled="editPriceOnly"
               @click="openLineEntri"
             >
               Entri
@@ -1311,7 +1336,7 @@ onMounted(async () => {
               size="xs"
               color="error"
               variant="ghost"
-              :disabled="!selectedLine"
+              :disabled="!selectedLine || editPriceOnly"
               @click="removeSelectedLine"
             >
               Hapus
@@ -1386,6 +1411,7 @@ onMounted(async () => {
               :model-value="lineDraft.productId"
               value-key="value"
               :items="productOptions"
+              :disabled="editPriceOnly"
               placeholder="Cari produk berdasarkan nama..."
               class="w-full"
               @update:model-value="(v: string | number | boolean) => { onLineProductChange(v); lineDirty = true }"
@@ -1399,7 +1425,7 @@ onMounted(async () => {
               <USelect
                 v-model="lineDraft.unitId"
                 :items="unitOptionsForLine(lineDraft)"
-                :disabled="!lineDraft.productId"
+                :disabled="!lineDraft.productId || editPriceOnly"
                 placeholder="Satuan..."
                 class="w-full"
                 @update:model-value="() => { lineDirty = true; fetchStockBalance(lineDraft.productId) }"
@@ -1434,6 +1460,7 @@ onMounted(async () => {
           >
             <QtyInput
               v-model="lineDraft.qtyInput"
+              :disabled="editPriceOnly"
               placeholder="0"
               :min="0"
               class="w-full"

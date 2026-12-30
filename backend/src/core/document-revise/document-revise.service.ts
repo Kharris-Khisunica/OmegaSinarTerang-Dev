@@ -53,6 +53,13 @@ export interface ReviseDocumentParams {
    * jalur (JournalPosterService.post) di sini.
    */
   applyChanges: (manager: EntityManager) => Promise<ApplyChangesResult>;
+  /**
+   * Revisi HARGA SAJA (30 Des 2026, faktur penjualan yang sudah punya Surat
+   * Jalan): barang & qty tidak berubah, jadi movement stok lama TETAP
+   * berlaku — tidak dibalik, applyChanges tidak boleh memposting stok baru.
+   * Hanya jurnal yang dibalik + diposting ulang.
+   */
+  keepStock?: boolean;
   /** Deskripsi baris jurnal pembalik, mis. "Pembalik revisi faktur JL/RM01-26090001". */
   reversalDescription: string;
   /**
@@ -120,6 +127,7 @@ export class DocumentReviseService {
       applyChanges,
       reversalDescription,
       windowExceededMessage,
+      keepStock,
     } = params;
 
     // K3: satu titik masuk PeriodLockValidator (§2.9 CLAUDE.md) — TIDAK
@@ -206,11 +214,13 @@ export class DocumentReviseService {
       throw err;
     }
 
-    const activeMovements = await this.stockRecorderService.findActiveMovements(
-      sourceType,
-      sourceId,
-      manager,
-    );
+    const activeMovements = keepStock
+      ? []
+      : await this.stockRecorderService.findActiveMovements(
+          sourceType,
+          sourceId,
+          manager,
+        );
     const reversedMovements: StockMovement[] = [];
     for (const movement of activeMovements) {
       if (Number(movement.qtyBaseUnit) > 0) {

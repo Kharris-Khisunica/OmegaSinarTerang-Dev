@@ -59,6 +59,11 @@ export class SalesInvoice {
   // (null untuk faktur TOKO). Tidak pernah ikut disimpan.
   salesOrderNumber?: string | null;
 
+  // 30 Des 2026 — true kalau faktur ini sudah pernah dibuatkan Surat Jalan
+  // (termasuk yang VOID): revisi hanya boleh mengubah harga. BUKAN kolom:
+  // hanya diisi findOne().
+  hasDeliveryOrder?: boolean;
+
   // 12 Des 2026 — potongan sisa tagihan dari dokumen lain (retur
   // REDUCE_INVOICE yang dipotongkan ke faktur ini, Kompensasi KP), dicetak
   // di nota sebagai "Potongan ... / Sisa Tagihan". BUKAN kolom: hanya

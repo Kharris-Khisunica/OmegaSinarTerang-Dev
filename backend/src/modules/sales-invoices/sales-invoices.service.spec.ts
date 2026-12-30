@@ -2363,6 +2363,253 @@ describe('SalesInvoicesService', () => {
       );
     });
 
+    describe('faktur yang sudah punya Surat Jalan — hanya harga (30 Des 2026)', () => {
+      async function createDeliveredInvoice() {
+        const customerId = await createTestCustomer(false);
+        const salesmanId = await createTestSalesman();
+        const productA = await createTestProduct('Produk SJ A');
+        const productB = await createTestProduct('Produk SJ B');
+        for (const productId of [productA, productB]) {
+          await dataSource.transaction((manager) =>
+            stockRecorderService.recordIn(
+              {
+                productId,
+                warehouseId: storeWarehouseId,
+                qtyBaseUnit: 100,
+                unitCost: 40000,
+                lotDate: new Date(`${daysAgoIso(1)}T00:00:00Z`),
+                movementDate: new Date(`${daysAgoIso(1)}T00:00:00Z`),
+                movementType: StockMovementType.PURCHASE,
+                sourceType: 'PURCHASE_INVOICE',
+                sourceId: null,
+                createdBy: masterUserId,
+              },
+              manager,
+            ),
+          );
+        }
+        const so = await salesOrdersService.create(
+          {
+            customerId,
+            salesmanId,
+            orderDate: daysAgoIso(0),
+            lines: [{ productId: productA, unitId: pcsUnitId, qtyInput: 25 }],
+          },
+          masterUser,
+        );
+        createdSalesOrderIds.push(so.salesOrder.id);
+        const dto = {
+          customerId,
+          salesChannel: SalesChannel.PENGIRIMAN,
+          salesOrderId: so.salesOrder.id,
+          invoiceDate: daysAgoIso(1),
+          termDays: 7,
+          lines: [
+            {
+              productId: productA,
+              unitId: pcsUnitId,
+              qtyInput: 25,
+              unitPrice: 144000,
+            },
+            {
+              productId: productB,
+              unitId: pcsUnitId,
+              qtyInput: 2,
+              unitPrice: 50000,
+            },
+          ],
+        };
+        const created = await service.create(dto, masterUser, undefined);
+        const invoiceId = created.salesInvoice.id;
+        createdInvoiceIds.push(invoiceId);
+
+        const suffix = `${Date.now()}${Math.floor(Math.random() * 1000)}`;
+        const vehicle: { id: string }[] = await dataSource.query(
+          `INSERT INTO vehicles (code, name) VALUES ($1, 'Mobil Uji') RETURNING id`,
+          [`V${suffix}`.slice(0, 20)],
+        );
+        const sj: { id: string }[] = await dataSource.query(
+          `INSERT INTO delivery_orders (delivery_number, delivery_date, sales_invoice_id, customer_id, salesman_id, vehicle_id, created_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+          [
+            `SJ-UJI-${suffix}`,
+            daysAgoIso(1),
+            invoiceId,
+            customerId,
+            salesmanId,
+            vehicle[0].id,
+            masterUserId,
+          ],
+        );
+        await dataSource.query(
+          `INSERT INTO delivery_order_lines (delivery_order_id, line_order, sales_invoice_line_id, product_id, unit_id, qty_input, qty_base_unit)
+           SELECT $1, line_order, id, product_id, unit_id, qty_input, qty_base_unit
+             FROM sales_invoice_lines WHERE sales_invoice_id = $2`,
+          [sj[0].id, invoiceId],
+        );
+        cleanups.push(async () => {
+          await dataSource.query(
+            `DELETE FROM delivery_order_lines WHERE delivery_order_id = $1`,
+            [sj[0].id],
+          );
+          await dataSource.query(`DELETE FROM delivery_orders WHERE id = $1`, [
+            sj[0].id,
+          ]);
+          await dataSource.query(`DELETE FROM vehicles WHERE id = $1`, [
+            vehicle[0].id,
+          ]);
+        });
+        return { dto, invoiceId, productA, productB };
+      }
+      const cleanups: (() => Promise<void>)[] = [];
+      afterEach(async () => {
+        for (const cleanup of cleanups.splice(0)) await cleanup();
+      });
+
+      const revise = (
+        invoiceId: string,
+        dto: Parameters<SalesInvoicesService['reviseInvoice']>[1],
+      ) =>
+        service.reviseInvoice(invoiceId, dto, masterUser, undefined, undefined);
+
+      async function activeJournal(invoiceId: string) {
+        const rows: { code_flag: string; d: string; c: string }[] =
+          await dataSource.query(
+            `SELECT CASE WHEN a.is_cogs_account THEN 'HPP'
+                         WHEN a.is_inventory_account THEN 'STOK'
+                         WHEN a.is_revenue_account THEN 'JUAL'
+                         ELSE 'AR' END AS code_flag,
+                    SUM(l.debit_amount) AS d, SUM(l.credit_amount) AS c
+               FROM journal_entries je
+               JOIN journal_entry_lines l ON l.journal_entry_id = je.id
+               JOIN chart_of_accounts a ON a.id = l.account_id
+              WHERE je.source_type = 'SALES_INVOICE' AND je.source_id = $1
+                AND je.is_reversal = false
+                AND NOT EXISTS (SELECT 1 FROM journal_entries r WHERE r.reversed_entry_id = je.id)
+              GROUP BY 1`,
+            [invoiceId],
+          );
+        return Object.fromEntries(
+          rows.map((r) => [r.code_flag, Number(r.d) - Number(r.c)]),
+        );
+      }
+
+      it('ubah harga saja -> sukses: id baris & HPP tetap, stok tidak bergerak, piutang & pendapatan ikut harga baru; VOID sesudahnya mengembalikan stok', async () => {
+        const { dto, invoiceId, productA } = await createDeliveredInvoice();
+        const before = await service.findOne(invoiceId);
+        expect(before.hasDeliveryOrder).toBe(true);
+        const movementCount = async () =>
+          Number(
+            (
+              await dataSource.query<{ n: string }[]>(
+                `SELECT COUNT(*) AS n FROM stock_movements WHERE product_id = $1`,
+                [productA],
+              )
+            )[0].n,
+          );
+        const movementsBefore = await movementCount();
+
+        const revised = await revise(invoiceId, {
+          ...dto,
+          reason: 'Harga ditawar saat barang turun',
+          lines: [{ ...dto.lines[0], unitPrice: 143500 }, dto.lines[1]],
+        });
+
+        expect(Number(revised.totalAmount)).toBe(
+          Number(before.totalAmount) - 12500,
+        );
+        expect(revised.revisionNumber).toBe(1);
+        expect(revised.lines.map((l) => l.id)).toEqual(
+          before.lines.map((l) => l.id),
+        );
+        expect(Number(revised.lines[0].unitPrice)).toBe(143500);
+        expect(revised.lines.map((l) => l.unitCostFifo)).toEqual(
+          before.lines.map((l) => l.unitCostFifo),
+        );
+        expect(await movementCount()).toBe(movementsBefore);
+        expect(await activeJournal(invoiceId)).toEqual({
+          AR: 3687500,
+          JUAL: -3687500,
+          HPP: 27 * 40000,
+          STOK: -27 * 40000,
+        });
+
+        await service.voidInvoice(
+          invoiceId,
+          { reasonCode: 'UJI', reasonNote: 'uji void sesudah revisi harga' },
+          masterUser,
+          undefined,
+          undefined,
+        );
+        const balance: { qty_base_unit: string }[] = await dataSource.query(
+          `SELECT qty_base_unit FROM product_stock_balance WHERE product_id = $1 AND warehouse_id = $2`,
+          [productA, storeWarehouseId],
+        );
+        expect(Number(balance[0].qty_base_unit)).toBe(100);
+      });
+
+      it('qty / tanggal / jumlah baris berubah -> 400 menyebut Surat Jalan; tanpa alasan -> 400', async () => {
+        const { dto, invoiceId } = await createDeliveredInvoice();
+        const reason = 'uji';
+        await expect(
+          revise(invoiceId, {
+            ...dto,
+            reason,
+            lines: [{ ...dto.lines[0], qtyInput: 24 }, dto.lines[1]],
+          }),
+        ).rejects.toThrow('hanya harga yang boleh direvisi');
+        await expect(
+          revise(invoiceId, { ...dto, reason, invoiceDate: daysAgoIso(0) }),
+        ).rejects.toThrow('hanya harga yang boleh direvisi');
+        await expect(
+          revise(invoiceId, { ...dto, reason, lines: [dto.lines[0]] }),
+        ).rejects.toThrow('hanya harga yang boleh direvisi');
+        await expect(revise(invoiceId, dto)).rejects.toThrow(
+          'Alasan revisi wajib diisi',
+        );
+      });
+
+      it('harga di bawah harga pokok tetap diminta persetujuan (412)', async () => {
+        const { dto, invoiceId } = await createDeliveredInvoice();
+        const attempt = revise(invoiceId, {
+          ...dto,
+          reason: 'uji',
+          lines: [{ ...dto.lines[0], unitPrice: 30000 }, dto.lines[1]],
+        });
+        const err: unknown = await attempt.catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(HttpException);
+        expect((err as HttpException).getStatus()).toBe(412);
+        const body = (err as HttpException).getResponse() as StepUpRequiredBody;
+        createdRequestIds.push(body.authorizationRequestId);
+      });
+
+      it('harga turun di bawah nominal yang sudah dibayar -> 400', async () => {
+        const { dto, invoiceId } = await createDeliveredInvoice();
+        const batch: { id: string }[] = await dataSource.query(
+          `INSERT INTO payment_batches (batch_number, payment_date, total_amount, created_by)
+           VALUES ($1, $2, 3700000, $3) RETURNING id`,
+          [`PAY-UJI-${Date.now()}`, daysAgoIso(0), masterUserId],
+        );
+        cleanups.push(async () => {
+          await dataSource.query(`DELETE FROM payment_batches WHERE id = $1`, [
+            batch[0].id,
+          ]);
+        });
+        await dataSource.query(
+          `INSERT INTO payments (payment_batch_id, invoice_type, invoice_id, allocated_amount)
+           VALUES ($1, 'SALES', $2, 3700000)`,
+          [batch[0].id, invoiceId],
+        );
+        await expect(
+          revise(invoiceId, {
+            ...dto,
+            reason: 'uji',
+            lines: [{ ...dto.lines[0], unitPrice: 143500 }, dto.lines[1]],
+          }),
+        ).rejects.toThrow('sudah melebihi total');
+      });
+    });
+
     it('faktur VOIDED -> revise ditolak', async () => {
       const { invoice, customerId, salesmanId, productId } =
         await createRevisableInvoice(0);

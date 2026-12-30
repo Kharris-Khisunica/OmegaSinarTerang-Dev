@@ -518,11 +518,15 @@ export class SalesInvoicesService {
     const invoice = await this.salesInvoicesRepository.findOne({
       where: { id },
       relations: { lines: true },
+      order: { lines: { lineOrder: 'ASC' } },
     });
     if (!invoice) {
       throw new BadRequestException('Faktur penjualan tidak ditemukan.');
     }
     await this.attachSalesOrderNumbers([invoice]);
+    invoice.hasDeliveryOrder = (
+      await this.findDownstreamDocuments(id, this.dataSource.manager)
+    ).hasDeliveryOrder;
     const deductionRows: {
       kind: 'RETUR' | 'KOMPENSASI';
       document_number: string;
@@ -846,6 +850,14 @@ export class SalesInvoicesService {
         'Faktur ini sudah VOID, tidak bisa direvisi.',
       );
     }
+    // Diperiksa SEBELUM gerbang persetujuan — operator tidak boleh menunggu
+    // approval untuk revisi yang ujungnya pasti ditolak. Diulang di dalam
+    // transaction (applyChanges) karena dokumen turunan bisa lahir di antara.
+    const priceOnly = await this.resolvePriceOnlyRevision(
+      existing,
+      dto,
+      this.dataSource.manager,
+    );
     // Peringatan stok minus (§2.8) dari posting ulang — dikembalikan ke FE
     // seperti create() (need_fixing.md #29 lanjutan, 6 Okt 2026).
     const stockWarnings: string[] = [];
@@ -986,6 +998,9 @@ export class SalesInvoicesService {
       const wasPrinted =
         existing.printStatus === SalesInvoicePrintStatus.PRINTED;
 
+      // Revisi harga saja: HPP lama dipertahankan persis (stok tidak disentuh).
+      let keptCogsCents = 0;
+
       await this.documentReviseService.revise({
         sourceType: 'SALES_INVOICE',
         sourceId: id,
@@ -993,16 +1008,30 @@ export class SalesInvoicesService {
         userId: user.sub,
         manager,
         reversalDescription: `Pembalik revisi faktur ${existing.invoiceNumber}`,
+        keepStock: priceOnly,
+        beforeReverse: async (manager) => {
+          if (priceOnly) {
+            keptCogsCents = await this.readActiveCogsCents(id, manager);
+          }
+        },
         applyChanges: async (manager): Promise<ApplyChangesResult> => {
-          // Faktur yang sudah punya Surat Jalan atau Retur Penjualan tidak
-          // boleh direvisi — sales_return_lines/delivery_order_lines
-          // menunjuk sales_invoice_lines(id) lewat FK sungguhan (migration
-          // CreateSalesReturns/CreateDeliveryOrders); menghapus baris lama
-          // untuk menulis ulang akan gagal dengan pelanggaran FK di tengah
-          // transaction, atau (kalau produk/qty ikut berubah) diam-diam
-          // membuat surat jalan/retur yang sudah ada seolah merujuk barang
-          // yang salah. VOID + faktur baru tetap jadi jalan keluarnya.
-          await this.assertNoDownstreamSalesDocuments(id, manager);
+          // Surat Jalan / Retur Penjualan menunjuk sales_invoice_lines(id)
+          // lewat FK sungguhan — lihat resolvePriceOnlyRevision(). Statusnya
+          // berubah sejak pemeriksaan pertama (SJ baru dibuat sementara
+          // menunggu persetujuan) -> minta ulang, jangan menebak.
+          const stillPriceOnly = await this.resolvePriceOnlyRevision(
+            existing,
+            dto,
+            manager,
+          );
+          if (stillPriceOnly !== priceOnly) {
+            throw new BadRequestException(
+              'Surat Jalan faktur ini baru saja dibuat — muat ulang faktur lalu coba lagi.',
+            );
+          }
+          if (priceOnly) {
+            await this.assertPaidWithinTotal(id, totalAmountCents, manager);
+          }
           // Faktur yang sudah dikompensasi / dipotong retur faktur lain (12
           // Des 2026) — nilai barunya bisa jatuh di bawah potongan itu.
           await assertInvoiceNotOffset('SALES', id, manager);
@@ -1036,13 +1065,27 @@ export class SalesInvoicesService {
           // hidup lewat jurnal pembalik+posting-ulang dan
           // stock_cost_consumptions, baris ini murni representasi TERKINI
           // dokumen (pola sama header yang di-UPDATE di atas). Aman karena
-          // assertNoDownstreamSalesDocuments() di atas sudah memastikan
-          // tidak ada dokumen lain yang menunjuk baris lama ini.
-          await manager.delete(SalesInvoiceLine, { salesInvoiceId: id });
+          // resolvePriceOnlyRevision() di atas sudah memastikan tidak ada
+          // dokumen lain yang menunjuk baris lama ini. Revisi harga saja
+          // (sudah ada SJ) meng-UPDATE baris yang sama: id, qty, dan
+          // unit_cost_fifo dipertahankan.
+          if (priceOnly) {
+            for (let i = 0; i < existing.lines.length; i++) {
+              await manager.update(SalesInvoiceLine, existing.lines[i].id, {
+                unitPrice: dto.lines[i].unitPrice.toFixed(2),
+                discountPercent: null,
+                discountAmount: fromCents(lineDiscountCents[i]).toFixed(2),
+                grossAmount: fromCents(grossCents[i]).toFixed(2),
+                netAmount: fromCents(lineNetCents[i]).toFixed(2),
+              });
+            }
+          } else {
+            await manager.delete(SalesInvoiceLine, { salesInvoiceId: id });
+          }
 
           const savedLines: SalesInvoiceLine[] = [];
-          let totalCogsCents = 0;
-          for (let i = 0; i < lineContexts.length; i++) {
+          let totalCogsCents = keptCogsCents;
+          for (let i = 0; !priceOnly && i < lineContexts.length; i++) {
             const ctx = lineContexts[i];
             const result = await this.stockRecorderService.recordOut(
               {
@@ -1204,6 +1247,7 @@ export class SalesInvoicesService {
       const updated = await manager.findOne(SalesInvoice, {
         where: { id },
         relations: { lines: true },
+        order: { lines: { lineOrder: 'ASC' } },
       });
       if (!updated) {
         throw new BadRequestException('Faktur penjualan tidak ditemukan.');
@@ -1511,36 +1555,124 @@ export class SalesInvoicesService {
   }
 
   /**
-   * Gerbang revisi (paket R6): sales_return_lines DAN delivery_order_lines
-   * menunjuk sales_invoice_lines(id) lewat FK sungguhan (REFERENCES, bukan
-   * kolom UUID polos) — migration 1785080602955-CreateSalesReturns.ts:77 dan
-   * 1785080602959-CreateDeliveryOrders.ts:76. Menghapus baris lama untuk
-   * menulis ulang (reviseInvoice()) akan gagal FK di tengah transaction kalau
-   * salah satunya sudah ada, atau — kalau baris tetap dipertahankan tapi
-   * kontennya diam-diam berubah — membuat surat jalan/retur yang sudah
-   * dicetak/diproses seolah merujuk produk/qty yang berbeda dari yang
-   * sungguhan terjadi. Diperiksa SEBELUM DELETE, bukan ditangkap dari error
-   * Postgres, supaya pesannya jelas dan menyebut jalan keluarnya.
+   * Dokumen yang menunjuk sales_invoice_lines(id) faktur ini lewat FK
+   * sungguhan. SJ/retur yang sudah VOID tetap dihitung — barisnya masih ada
+   * dan FK-nya masih berlaku.
    */
-  private async assertNoDownstreamSalesDocuments(
+  private async findDownstreamDocuments(
     salesInvoiceId: string,
     manager: EntityManager,
+  ): Promise<{ hasDeliveryOrder: boolean; hasSalesReturn: boolean }> {
+    const rows: { has_delivery: boolean; has_return: boolean }[] =
+      await manager.query(
+        `SELECT EXISTS (
+                  SELECT 1 FROM delivery_order_lines d
+                  JOIN sales_invoice_lines l ON l.id = d.sales_invoice_line_id
+                  WHERE l.sales_invoice_id = $1
+                ) AS has_delivery,
+                EXISTS (
+                  SELECT 1 FROM sales_return_lines r
+                  JOIN sales_invoice_lines l ON l.id = r.sales_invoice_line_id
+                  WHERE l.sales_invoice_id = $1
+                ) AS has_return`,
+        [salesInvoiceId],
+      );
+    return {
+      hasDeliveryOrder: rows[0].has_delivery,
+      hasSalesReturn: rows[0].has_return,
+    };
+  }
+
+  /**
+   * Gerbang revisi atas dokumen turunan (paket R6, dilonggarkan 30 Des 2026).
+   *  - Ada Retur Penjualan -> ditolak (nilai retur ikut harga faktur lama).
+   *  - Ada Surat Jalan -> HANYA harga/diskon (+ termin, salesman) yang boleh
+   *    berubah: pelanggan sering menawar saat barang turun, sesudah SJ
+   *    dicetak. Barang, qty, satuan, urutan, pelanggan, tanggal, saluran, dan
+   *    SO wajib sama supaya SJ yang beredar tetap benar. Mengembalikan true.
+   *  - Tidak ada keduanya -> false (revisi penuh seperti semula).
+   */
+  private async resolvePriceOnlyRevision(
+    existing: SalesInvoice,
+    dto: ReviseSalesInvoiceDto,
+    manager: EntityManager,
+  ): Promise<boolean> {
+    const { hasDeliveryOrder, hasSalesReturn } =
+      await this.findDownstreamDocuments(existing.id, manager);
+    if (hasSalesReturn) {
+      throw new BadRequestException(
+        'Faktur ini sudah punya Retur Penjualan yang merujuk baris-barisnya — tidak bisa direvisi. Gunakan VOID lalu terbitkan faktur baru.',
+      );
+    }
+    if (!hasDeliveryOrder) {
+      return false;
+    }
+
+    const sameHeader =
+      dto.customerId === existing.customerId &&
+      dto.salesChannel === existing.salesChannel &&
+      (dto.salesOrderId ?? null) === existing.salesOrderId &&
+      dto.invoiceDate.slice(0, 10) === existing.invoiceDate;
+    const sameLines =
+      dto.lines.length === existing.lines.length &&
+      dto.lines.every((line, i) => {
+        const old = existing.lines[i];
+        return (
+          line.productId === old.productId &&
+          line.unitId === old.unitId &&
+          line.qtyInput === Number(old.qtyInput)
+        );
+      });
+    if (!sameHeader || !sameLines) {
+      throw new BadRequestException(
+        'Faktur ini sudah punya Surat Jalan — hanya harga yang boleh direvisi. Kalau barang, qty, pelanggan, atau tanggalnya salah, gunakan VOID lalu terbitkan faktur baru.',
+      );
+    }
+    if (!dto.reason?.trim()) {
+      throw new BadRequestException(
+        'Alasan revisi wajib diisi untuk faktur yang sudah punya Surat Jalan.',
+      );
+    }
+    return true;
+  }
+
+  /** HPP yang tercatat di jurnal AKTIF faktur — dipakai ulang revisi harga. */
+  private async readActiveCogsCents(
+    salesInvoiceId: string,
+    manager: EntityManager,
+  ): Promise<number> {
+    const entry = await this.journalPosterService.findActiveEntry(
+      'SALES_INVOICE',
+      salesInvoiceId,
+      manager,
+    );
+    const cogsAccountId = await this.accountResolverService.resolveSingleActive(
+      'is_cogs_account = true',
+      'Harga Pokok Penjualan',
+      manager,
+    );
+    return (entry?.lines ?? [])
+      .filter((line) => line.accountId === cogsAccountId)
+      .reduce((sum, line) => sum + toCents(Number(line.debitAmount)), 0);
+  }
+
+  /** Total baru tidak boleh lebih kecil dari yang sudah dibayar pelanggan. */
+  private async assertPaidWithinTotal(
+    salesInvoiceId: string,
+    newTotalCents: number,
+    manager: EntityManager,
   ): Promise<void> {
-    const rows: { exists: boolean }[] = await manager.query(
-      `SELECT EXISTS (
-         SELECT 1 FROM delivery_order_lines d
-         JOIN sales_invoice_lines l ON l.id = d.sales_invoice_line_id
-         WHERE l.sales_invoice_id = $1
-         UNION ALL
-         SELECT 1 FROM sales_return_lines r
-         JOIN sales_invoice_lines l ON l.id = r.sales_invoice_line_id
-         WHERE l.sales_invoice_id = $1
-       ) AS exists`,
+    const rows: { paid: string }[] = await manager.query(
+      `SELECT COALESCE(SUM(p.allocated_amount), 0) AS paid
+         FROM payments p
+         JOIN payment_batches b ON b.id = p.payment_batch_id
+        WHERE p.invoice_type = 'SALES' AND p.invoice_id = $1
+          AND b.posting_status = 'POSTED'`,
       [salesInvoiceId],
     );
-    if (rows[0]?.exists) {
+    if (toCents(Number(rows[0].paid)) > newTotalCents) {
       throw new BadRequestException(
-        'Faktur ini sudah punya Surat Jalan atau Retur Penjualan yang merujuk baris-barisnya — tidak bisa direvisi. Gunakan VOID lalu terbitkan faktur baru.',
+        'Pembayaran faktur ini sudah melebihi total setelah harga diturunkan. Perbaiki nominal pembayarannya dulu, baru revisi harga faktur.',
       );
     }
   }
