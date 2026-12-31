@@ -139,7 +139,7 @@ export const DOCUMENT_CONTINUITY_TYPES: Partial<
     partyExpression:
       "(SELECT c.name FROM customers c WHERE c.id = t.customer_id) || ' / ' || (SELECT s.name FROM suppliers s WHERE s.id = t.supplier_id)",
     amountExpression: 't.amount',
-    label: 'Kompensasi Hutang-Piutang (KP)',
+    label: 'Barter Barang (KP)',
   },
   JOURNAL_ENTRY: {
     table: 'journal_entries',

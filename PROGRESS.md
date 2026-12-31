@@ -4798,6 +4798,20 @@ Ditemukan saat menelusuri pembayaran supplier di salinan data klien. Migration `
   Operasional, Pindah Buku, Pelunasan Kasbon, Kompensasi, Jurnal, Stok Opname.
 - **Checkbox retur** (beli & jual): lebih besar, garis hijau tebal, baris tercentang disorot.
 
+### Barter Barang: ganti nama & ubah, konfirmasi keluar Kas (31 Des 2026)
+
+*Permintaan user 31 Des 2026 — belum dikonfirmasi ulang ke klien. Tanpa migration.*
+
+- **"Kompensasi Hutang-Piutang" → "Barter Barang"** di menu, layar, cetak, Laporan Kontinuitas,
+  laporan harian, pesan error, dan teks jurnal baru. Kode `KP`, tabel, dan URL tidak berubah;
+  jurnal lama tetap bertuliskan "Kompensasi".
+- **Ubah Barter Barang**: `PATCH /compensations/:id/revise` (§2.16a), nomor tetap,
+  `revision_number++`, `UNLOCK_PRINT` intent EDIT kalau sudah dicetak. FE: `<BarterFormModal>`
+  dipakai Entri dan Ubah; nomor revisi tampil di detail dan nota.
+- **Konfirmasi sebelum keluar**: `useUnsavedGuard()` dipasang di entri & ubah Penerimaan Kas,
+  Pengeluaran Kas, dan Barter Barang — tombol X, Esc, klik di luar, pindah menu, tutup tab.
+  Hanya bertanya kalau isinya berbeda dari semula.
+
 ## 5. UAT Mingguan
 
 Diikuti **Master dan operator**. Operator wajib ikut sejak minggu pertama — dialah yang menemukan hambatan input.

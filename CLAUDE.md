@@ -125,7 +125,7 @@ transaksi. Cabang kedua = proyek terpisah berskala minggu, bukan setelan.
    | Penerimaan Kas | `PAY` | plan |
    | Pengeluaran Kas (pembayaran hutang) | `PH` | 31 Des 2026, deret sendiri; `source_type` jurnal tetap `PAYMENT` |
    | Jurnal Manual | `JE` | plan |
-   | Kompensasi Hutang-Piutang | `KP` | 12 Des 2026 (§3 "Lain-lain") |
+   | Barter Barang (dulu Kompensasi Hutang-Piutang) | `KP` | 12 Des 2026 (§3 "Lain-lain") |
 
    **Nomor tidak boleh hilang.** Karena counter berupa tabel di dalam transaction
    pemanggil, rollback ikut mengembalikan nomor — tidak ada lubang dari transaksi gagal.
@@ -209,7 +209,7 @@ transaksi. Cabang kedua = proyek terpisah berskala minggu, bukan setelan.
     daftar periode. Layar wajib memperingatkan bahwa laporan yang sudah diserahkan bisa berubah.
 
 16. **Kunci cetak.** Berlaku untuk **8 dokumen**: `JL`, `B1`, `GD`, `SJ`, `RJ`, `RB`, `PAY`/`PH`,
-    `KP` *(Kompensasi, ditambah 12 Des 2026)*.
+    `KP` *(Barter Barang, ditambah 12 Des 2026)*.
     **Sales Order (`SO`) tidak ikut** — keputusan 29 Juli. SO bukan dokumen yang mengikat
     uang atau stok.
 
@@ -283,6 +283,10 @@ transaksi. Cabang kedua = proyek terpisah berskala minggu, bukan setelan.
       Pengeluaran) tidak** — jalan keluarnya VOID + entri baru. `CASH_OUTFLOW` dievaluasi
       ulang atas nominal baru. Baris `payments`/`payment_methods` lama ditulis ulang dalam
       satu event revisi, tanda selisih (§2.18) dihitung ulang dari baris baru.
+    - **Barter Barang (`KP`)** memakai mesin yang sama sejak 31 Des 2026 *(keputusan user, belum
+      dikonfirmasi ulang ke klien)*: `PATCH /compensations/:id/revise`. Tanggal, pelanggan, supplier,
+      faktur, nilai, dan keterangan semuanya boleh diganti (tidak ada dokumen turunan); stok tidak
+      disentuh. Sisa faktur dihitung ulang tanpa barter lama.
     - `stock_cost_lots.movement_id` (migration `AddMovementIdToStockCostLots`) mengunci
       satu lot ke movement `recordIn()` PERSIS yang membentuknya — **wajib**, supaya lot
       dari posting LAMA (sudah dibalik revisi sebelumnya) tidak pernah salah terbaca
@@ -368,7 +372,7 @@ transaksi. Cabang kedua = proyek terpisah berskala minggu, bukan setelan.
   - **Tujuh tempat** menyentuh akun piutang: faktur penjualan, alokasi pembayaran,
     retur penjualan, pembalikan VOID, saldo awal piutang, **revisi faktur penjualan**
     (paket R6, §2.16a — akun piutang ikut berpindah kalau `customerId` diganti saat
-    revisi), **Kompensasi Hutang-Piutang** (`KP`, 12 Des 2026). Ketujuhnya **wajib**
+    revisi), **Barter Barang** (`KP`, 12 Des 2026). Ketujuhnya **wajib**
     membaca `customer.ar_account_id ?? default` lewat
     **satu fungsi bersama**. Satu saja yang menuliskan akun default secara langsung →
     saldo pelanggan bocor tanpa error apa pun.
@@ -635,16 +639,18 @@ Detail penuh & jejak tanya-jawab di `docs/PERTANYAAN_KLIEN_BIAYA_OPERASIONAL*.md
     (`sales_returns.applied_invoice_id`, NULL = faktur asal) — faktur tgl 5 dipotong retur
     barang faktur tgl 4. Jurnal tidak berubah; nota faktur mencetak `POTONGAN RETUR … /
     SISA TAGIHAN` (status sub-ledger, bebas kunci cetak). Faktur yang sudah dipotong retur
-    lain atau dikompensasi tidak bisa di-VOID/direvisi sebelum dokumen itu di-VOID
+    lain atau dibarter tidak bisa di-VOID/direvisi sebelum dokumen itu di-VOID
     (`invoice-offset-guard.ts`).
-- **Kompensasi Hutang-Piutang (`KP`)** *(12 Des 2026, feedback testing 10 Des #5, keputusan
+- **Barter Barang (`KP`)** — nama lama "Kompensasi Hutang-Piutang", diganti 31 Des 2026 di layar,
+  cetak, dan jurnal baru; kode `KP`, tabel, dan endpoint `/compensations` tetap *(12 Des 2026, feedback testing 10 Des #5, keputusan
   user, belum dikonfirmasi ulang ke klien)*: barter — toko membeli 100 jt dari Bapak A, Bapak A
-  membeli 70 jt → 70 jt dikompensasi, sisa 30 jt dibayar lewat Pengeluaran Kas. Jual-beli tetap
+  membeli 70 jt → 70 jt dibarter, sisa 30 jt dibayar lewat Pengeluaran Kas. Jual-beli tetap
   lewat Faktur Pembelian & Faktur Penjualan biasa; KP hanya menyaling-hapuskan uang:
   Hutang Usaha (D) / Piutang pelanggan (K, `customer_id`). Pihak dipilih dua kali (master
   pelanggan & supplier terpisah). Σ faktur penjualan = Σ faktur pembelian, masing-masing ≤
   sisa tagihan. Sisa faktur dihitung satu tempat (`PaymentsService.getAlreadyReducedCents`).
-  Ikut kunci cetak & Laporan Kontinuitas; tanpa revisi (VOID + baru, VOID_DOCUMENT untuk Operator).
+  Ikut kunci cetak & Laporan Kontinuitas. **Bisa direvisi di tempat** sejak 31 Des 2026 (§2.16a);
+  VOID: `VOID_DOCUMENT` untuk Operator.
 - ~~`GET /suppliers` untuk `OPERATOR` ter-mask~~ — **dicabut 17 Okt 2026** (Hari 44): supplier
   hanya punya nama, tidak ada lagi yang disensor.
 - **Sales Order tanpa harga** *(revisi 17 Okt 2026, Hari 44)*: layar SO tidak lagi menampilkan

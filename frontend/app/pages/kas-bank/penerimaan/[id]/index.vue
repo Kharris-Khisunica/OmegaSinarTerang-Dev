@@ -75,6 +75,8 @@ function handlePrint() {
 
 // --- Ubah (revisi-di-tempat) ---------------------------------------------
 const editOpen = ref(false)
+const editDirty = ref(false)
+const { onOpenChange: onEditOpenChange } = useUnsavedGuard(editOpen, editDirty)
 const editSource = ref<PaymentReviseSource | null>(null)
 
 function openEdit(reason = '') {
@@ -309,16 +311,18 @@ function handleUnlockPrint(payload: { intent: 'EDIT' | 'VOID', reason: string })
     </template>
 
     <UModal
-      v-model:open="editOpen"
+      :open="editOpen"
       :title="`Revisi ${detail?.paymentBatch.batchNumber ?? ''}`"
       description="Nomor batch tetap. Jurnal lama dibalik lalu diposting ulang sesuai isi baru."
       :ui="{ content: 'sm:max-w-4xl' }"
+      @update:open="onEditOpenChange"
     >
       <template #body>
         <PaymentAllocationForm
           v-if="editSource"
           invoice-type="SALES"
           :revise="editSource"
+          @update:dirty="(v: boolean) => (editDirty = v)"
           @confirmed="onRevised"
         />
       </template>

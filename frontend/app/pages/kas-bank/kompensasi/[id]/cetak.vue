@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// Nota Kompensasi Hutang-Piutang (KP, 12 Des 2026) — tidak ada referensi
+// Nota Barter Barang (KP, 12 Des 2026) — tidak ada referensi
 // sistem lama; struktur diturunkan dari nota Retur Penjualan (PANDUAN_UI.md
 // §13.1/§13.3): A5 landscape, dua per A4 portrait, kepala toko dari
 // settings, kaki GRAND TOTAL + baris audit cetak. Ikut kunci cetak §2.16.
@@ -63,7 +63,7 @@ onMounted(async () => {
   try {
     await loadAll()
   } catch (err) {
-    loadError.value = getErrorMessage(err, 'Gagal memuat data kompensasi.')
+    loadError.value = getErrorMessage(err, 'Gagal memuat data barter barang.')
   } finally {
     loading.value = false
   }
@@ -151,7 +151,7 @@ async function triggerPrint() {
         <div class="flex items-start justify-between">
           <div>
             <div class="font-bold text-base">
-              KOMPENSASI HUTANG-PIUTANG
+              BARTER BARANG
             </div>
             <div v-if="store.store_name">
               {{ store.store_name }}
@@ -162,7 +162,10 @@ async function triggerPrint() {
           </div>
           <div class="text-right">
             <div>{{ store.store_city ? `${store.store_city}, ` : '' }}{{ ddMonShortyyyy(doc.compensationDate) }}</div>
-            <div>NO. NOTA : {{ doc.compensationNumber }}</div>
+            <div>
+              NO. NOTA : {{ doc.compensationNumber }}
+              <span v-if="doc.revisionNumber > 0">( Revisi ke-{{ doc.revisionNumber }} )</span>
+            </div>
           </div>
         </div>
 
@@ -237,7 +240,7 @@ async function triggerPrint() {
           </div>
           <div class="text-right">
             <div>
-              NILAI KOMPENSASI :
+              NILAI BARTER :
               <span class="font-bold underline decoration-double ml-2">{{ rupiah(doc.amount, { bare: true }) }}</span>
             </div>
             <div class="text-xs text-neutral-500">

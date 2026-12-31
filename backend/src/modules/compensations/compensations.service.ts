@@ -1,8 +1,13 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
-import { DataSource } from 'typeorm';
+import { DataSource, EntityManager } from 'typeorm';
 import { AccountResolverService } from '../../core/account-resolver/account-resolver.service';
 import { DocumentCounterService } from '../../core/document-counter/document-counter.service';
+import {
+  ApplyChangesResult,
+  DocumentReviseService,
+} from '../../core/document-revise/document-revise.service';
+import { PostJournalLineDto } from '../../core/journal-poster/dto/post-journal.dto';
 import { JournalPosterService } from '../../core/journal-poster/journal-poster.service';
 import { PrintLockService } from '../../core/print-lock/print-lock.service';
 import { ArAccountResolverService } from '../../core/receivables/ar-account-resolver.service';
@@ -24,6 +29,7 @@ import { PaymentsService } from '../payments/payments.service';
 import { Supplier } from '../suppliers/entities/supplier.entity';
 import { CompensationQueryDto } from './dto/compensation-query.dto';
 import { CreateCompensationDto } from './dto/create-compensation.dto';
+import { ReviseCompensationDto } from './dto/revise-compensation.dto';
 import { VoidCompensationDto } from './dto/void-compensation.dto';
 import { CompensationLine } from './entities/compensation-line.entity';
 import {
@@ -52,6 +58,8 @@ export interface CompensationLineRow {
   invoiceDate: string;
   invoiceTotal: number;
   amount: number;
+  /** Sisa faktur SEANDAINYA dokumen ini tidak ada — batas nilai saat direvisi. */
+  outstandingExcludingThis: number;
 }
 
 export interface CompensationRow {
@@ -106,7 +114,8 @@ export interface CreateCompensationResult {
 }
 
 /**
- * Kompensasi Hutang-Piutang, dokumen KP (12 Des 2026, feedback testing
+ * Barter Barang (dulu "Kompensasi Hutang-Piutang", ganti nama 31 Des 2026 —
+ * nama tabel/endpoint/kode KP tetap), dokumen KP (12 Des 2026, feedback testing
  * 10 Des #5 — keputusan user, belum dikonfirmasi ulang ke klien, pola sama
  * Payment §2.12).
  *
@@ -124,8 +133,8 @@ export interface CreateCompensationResult {
  * ditagih lewat Penerimaan Kas biasa — keduanya membaca sisa faktur dari
  * PaymentsService.getAlreadyReducedCents(), yang ikut menghitung baris KP.
  *
- * Tidak ada revisi-di-tempat: salah input = VOID (jurnal pembalik
- * bertanggal hari ini, §2.2) + dokumen baru. Ikut kunci cetak §2.16.
+ * Revisi-di-tempat lewat reviseCompensation() (31 Des 2026, pola batch
+ * Pembayaran §2.16a). Ikut kunci cetak §2.16.
  * Backdate divalidasi JournalPosterService (PeriodLockValidator, 2 hari).
  */
 @Injectable()
@@ -136,6 +145,7 @@ export class CompensationsService {
     private readonly accountResolverService: AccountResolverService,
     private readonly arAccountResolverService: ArAccountResolverService,
     private readonly documentCounterService: DocumentCounterService,
+    private readonly documentReviseService: DocumentReviseService,
     private readonly journalPosterService: JournalPosterService,
     private readonly paymentsService: PaymentsService,
     private readonly printLockService: PrintLockService,
@@ -147,92 +157,18 @@ export class CompensationsService {
     dto: CreateCompensationDto,
     user: AuthenticatedUser,
   ): Promise<CreateCompensationResult> {
-    const salesLines = dto.lines.filter(
-      (l) => l.invoiceType === PaymentInvoiceType.SALES,
-    );
-    const purchaseLines = dto.lines.filter(
-      (l) => l.invoiceType === PaymentInvoiceType.PURCHASE,
-    );
-    if (salesLines.length === 0 || purchaseLines.length === 0) {
-      throw new BadRequestException(
-        'Kompensasi wajib memuat minimal satu faktur penjualan dan satu faktur pembelian.',
-      );
-    }
-    const seen = new Set<string>();
-    for (const line of dto.lines) {
-      const key = `${line.invoiceType}:${line.invoiceId}`;
-      if (seen.has(key)) {
-        throw new BadRequestException(
-          'Faktur yang sama tidak boleh muncul dua kali dalam satu kompensasi.',
-        );
-      }
-      seen.add(key);
-    }
-    const salesCents = salesLines.reduce((s, l) => s + toCents(l.amount), 0);
-    const purchaseCents = purchaseLines.reduce(
-      (s, l) => s + toCents(l.amount),
-      0,
-    );
-    if (salesCents !== purchaseCents) {
-      throw new BadRequestException(
-        `Total piutang yang dikompensasi (Rp ${fromCents(salesCents).toLocaleString('id-ID')}) harus sama dengan total hutang yang dikompensasi (Rp ${fromCents(purchaseCents).toLocaleString('id-ID')}).`,
-      );
-    }
+    const amount = this.assertLinesBalanced(dto);
     const compensationDate = parseDateOnly(dto.compensationDate);
 
     const compensationId = await this.dataSource.transaction(
       async (manager) => {
-        const customer = await manager.findOne(Customer, {
-          where: { id: dto.customerId },
-        });
-        if (!customer) {
-          throw new BadRequestException('Pelanggan tidak ditemukan.');
-        }
-        const supplier = await manager.findOne(Supplier, {
-          where: { id: dto.supplierId },
-        });
-        if (!supplier) {
-          throw new BadRequestException('Supplier tidak ditemukan.');
-        }
-
-        // Validasi pemilik faktur + sisa tagihan TERKUNCI (FOR UPDATE di
-        // dalam lockInvoiceAndGetOutstandingCents) — pola Payment confirm().
-        for (const line of dto.lines) {
-          const isSales = line.invoiceType === PaymentInvoiceType.SALES;
-          const ownerRows: { party_id: string; invoice_number: string }[] =
-            await manager.query(
-              isSales
-                ? `SELECT customer_id AS party_id, invoice_number FROM sales_invoices WHERE id = $1`
-                : `SELECT supplier_id AS party_id, invoice_number FROM purchase_invoices WHERE id = $1`,
-              [line.invoiceId],
-            );
-          if (ownerRows.length === 0) {
-            throw new BadRequestException('Faktur tidak ditemukan.');
-          }
-          const { party_id: partyId, invoice_number: invoiceNumber } =
-            ownerRows[0];
-          if (isSales && partyId !== customer.id) {
-            throw new BadRequestException(
-              `Faktur penjualan ${invoiceNumber} bukan milik pelanggan ${customer.name}.`,
-            );
-          }
-          if (!isSales && partyId !== supplier.id) {
-            throw new BadRequestException(
-              `Faktur pembelian ${invoiceNumber} bukan milik supplier ${supplier.name}.`,
-            );
-          }
-          const { outstandingCents } =
-            await this.paymentsService.lockInvoiceAndGetOutstandingCents(
-              line.invoiceType,
-              line.invoiceId,
-              manager,
-            );
-          if (toCents(line.amount) > outstandingCents) {
-            throw new BadRequestException(
-              `Nilai kompensasi faktur ${invoiceNumber} melebihi sisa tagihannya (sisa Rp ${fromCents(Math.max(outstandingCents, 0)).toLocaleString('id-ID')}).`,
-            );
-          }
-        }
+        const { customer, supplier } = await this.loadParties(dto, manager);
+        await this.assertInvoicesWithinOutstanding(
+          dto,
+          customer,
+          supplier,
+          manager,
+        );
 
         const compensationNumber =
           await this.documentCounterService.getNextNumber(
@@ -240,7 +176,6 @@ export class CompensationsService {
             compensationDate,
             manager,
           );
-        const amount = fromCents(salesCents);
         const saved = await manager.save(
           Compensation,
           manager.create(Compensation, {
@@ -253,55 +188,27 @@ export class CompensationsService {
             createdBy: user.sub,
           }),
         );
-        // Urutan baris: penjualan dulu, lalu pembelian — urutan tampil di
-        // layar & cetak.
-        const ordered = [...salesLines, ...purchaseLines];
-        await manager.save(
-          CompensationLine,
-          ordered.map((line, i) =>
-            manager.create(CompensationLine, {
-              compensationId: saved.id,
-              lineOrder: i + 1,
-              invoiceType: line.invoiceType,
-              invoiceId: line.invoiceId,
-              amount: line.amount.toFixed(2),
-            }),
-          ),
-        );
+        await this.writeLines(saved.id, dto, manager);
 
-        const apAccountId =
-          await this.accountResolverService.resolveSingleActive(
-            'is_payable_account = true',
-            'Hutang Usaha',
-            manager,
-          );
-        const arAccountId = await this.arAccountResolverService.resolve(
-          customer,
-          manager,
-        );
-        const description = `Kompensasi ${compensationNumber} — ${supplier.name} / ${customer.name}${dto.notes ? ` — ${dto.notes}` : ''}`;
         await this.journalPosterService.post(
           {
             entryDate: compensationDate,
-            description,
+            description: journalDescription(
+              compensationNumber,
+              customer,
+              supplier,
+              dto.notes,
+            ),
             sourceType: 'COMPENSATION',
             sourceId: saved.id,
             createdBy: user.sub,
-            lines: [
-              {
-                accountId: apAccountId,
-                debit: amount,
-                credit: 0,
-                description: `Hutang ke ${supplier.name} dikompensasi ${compensationNumber}`,
-              },
-              {
-                accountId: arAccountId,
-                debit: 0,
-                credit: amount,
-                description: `Piutang ${customer.name} dikompensasi ${compensationNumber}`,
-                customerId: customer.id,
-              },
-            ],
+            lines: await this.buildJournalLines(
+              compensationNumber,
+              customer,
+              supplier,
+              amount,
+              manager,
+            ),
           },
           manager,
         );
@@ -314,6 +221,277 @@ export class CompensationsService {
       { where: { sourceType: 'COMPENSATION', sourceId: compensationId } },
     );
     return { compensation: await this.findOne(compensationId), journalEntry };
+  }
+
+  /**
+   * Revisi-di-tempat (31 Des 2026, keputusan user, belum dikonfirmasi ulang
+   * ke klien) — pola PERSIS PaymentsService.reviseBatch(): nomor KP tetap,
+   * jurnal lama dibalik bertanggal dokumen asli lalu diposting ulang.
+   * Semua isi boleh diganti (tanggal, pihak, faktur, nilai, keterangan):
+   * dokumen ini tidak punya dokumen turunan. Jendela = batas backdate §2.9.
+   * Kunci cetak: PRINTED wajib UNLOCK_PRINT intent EDIT.
+   */
+  async reviseCompensation(
+    id: string,
+    dto: ReviseCompensationDto,
+    user: AuthenticatedUser,
+    authorizationRequestId: string | undefined,
+  ): Promise<CompensationDetail> {
+    const existing = await this.findOne(id);
+    if (existing.postingStatus === CompensationPostingStatus.VOIDED) {
+      throw new BadRequestException(VOIDED_MESSAGE);
+    }
+    const amount = this.assertLinesBalanced(dto);
+
+    await this.printLockService.preflight({
+      table: 'compensations',
+      sourceType: 'COMPENSATION',
+      documentId: id,
+      documentLabel: existing.compensationNumber,
+      intent: 'EDIT',
+      reason: dto.reason,
+      user,
+      authorizationRequestId,
+    });
+
+    await this.dataSource.transaction(async (manager) => {
+      // Dibaca ULANG di bawah kunci baris — revisi/VOID/cetak lain atas
+      // dokumen yang sama menunggu, dan tanggal/status cetak yang dipakai
+      // di bawah pasti yang terakhir tersimpan.
+      const locked: {
+        posting_status: CompensationPostingStatus;
+        print_status: CompensationPrintStatus;
+        compensation_date: string;
+      }[] = await manager.query(
+        `SELECT posting_status, print_status, compensation_date::text AS compensation_date
+           FROM compensations WHERE id = $1 FOR UPDATE`,
+        [id],
+      );
+      if (locked[0]?.posting_status !== CompensationPostingStatus.POSTED) {
+        throw new BadRequestException(VOIDED_MESSAGE);
+      }
+
+      await this.printLockService.consume({
+        table: 'compensations',
+        sourceType: 'COMPENSATION',
+        documentId: id,
+        documentLabel: existing.compensationNumber,
+        intent: 'EDIT',
+        reason: dto.reason,
+        user,
+        authorizationRequestId,
+        manager,
+      });
+
+      await this.documentReviseService.revise({
+        sourceType: 'COMPENSATION',
+        sourceId: id,
+        originalDate: parseDateOnly(locked[0].compensation_date),
+        userId: user.sub,
+        manager,
+        // Barter tidak pernah menyentuh stok.
+        keepStock: true,
+        reversalDescription: `Pembalik revisi barter barang ${existing.compensationNumber}`,
+        windowExceededMessage:
+          'Barter barang berumur lebih dari {days} hari tidak bisa direvisi. Gunakan VOID lalu buat entri baru.',
+        applyChanges: async (m): Promise<ApplyChangesResult> => {
+          // Baris lama dihapus DULU supaya sisa faktur dihitung tanpa
+          // potongan dokumen ini sendiri.
+          await m.delete(CompensationLine, { compensationId: id });
+          const { customer, supplier } = await this.loadParties(dto, m);
+          await this.assertInvoicesWithinOutstanding(
+            dto,
+            customer,
+            supplier,
+            m,
+          );
+          await m.update(Compensation, id, {
+            compensationDate: dto.compensationDate,
+            customerId: customer.id,
+            supplierId: supplier.id,
+            amount: amount.toFixed(2),
+            notes: dto.notes ?? null,
+          });
+          await this.writeLines(id, dto, m);
+          return {
+            repostDate: parseDateOnly(dto.compensationDate),
+            journalDescription: `${journalDescription(existing.compensationNumber, customer, supplier, dto.notes)} (revisi)`,
+            journalLines: await this.buildJournalLines(
+              existing.compensationNumber,
+              customer,
+              supplier,
+              amount,
+              m,
+            ),
+          };
+        },
+      });
+
+      // consume() SUDAH menaikkan revision_number kalau PRINTED (K4).
+      if (locked[0].print_status !== CompensationPrintStatus.PRINTED) {
+        await manager.increment(Compensation, { id }, 'revisionNumber', 1);
+      }
+    });
+
+    return this.findOne(id);
+  }
+
+  /** Validasi isi tanpa DB; mengembalikan nilai barter (rupiah). */
+  private assertLinesBalanced(dto: CreateCompensationDto): number {
+    const salesLines = dto.lines.filter(
+      (l) => l.invoiceType === PaymentInvoiceType.SALES,
+    );
+    const purchaseLines = dto.lines.filter(
+      (l) => l.invoiceType === PaymentInvoiceType.PURCHASE,
+    );
+    if (salesLines.length === 0 || purchaseLines.length === 0) {
+      throw new BadRequestException(
+        'Barter barang wajib memuat minimal satu faktur penjualan dan satu faktur pembelian.',
+      );
+    }
+    const seen = new Set<string>();
+    for (const line of dto.lines) {
+      const key = `${line.invoiceType}:${line.invoiceId}`;
+      if (seen.has(key)) {
+        throw new BadRequestException(
+          'Faktur yang sama tidak boleh muncul dua kali dalam satu barter.',
+        );
+      }
+      seen.add(key);
+    }
+    const salesCents = salesLines.reduce((s, l) => s + toCents(l.amount), 0);
+    const purchaseCents = purchaseLines.reduce(
+      (s, l) => s + toCents(l.amount),
+      0,
+    );
+    if (salesCents !== purchaseCents) {
+      throw new BadRequestException(
+        `Total piutang yang dibarter (Rp ${fromCents(salesCents).toLocaleString('id-ID')}) harus sama dengan total hutang yang dibarter (Rp ${fromCents(purchaseCents).toLocaleString('id-ID')}).`,
+      );
+    }
+    return fromCents(salesCents);
+  }
+
+  private async loadParties(
+    dto: CreateCompensationDto,
+    manager: EntityManager,
+  ): Promise<{ customer: Customer; supplier: Supplier }> {
+    const customer = await manager.findOne(Customer, {
+      where: { id: dto.customerId },
+    });
+    if (!customer) {
+      throw new BadRequestException('Pelanggan tidak ditemukan.');
+    }
+    const supplier = await manager.findOne(Supplier, {
+      where: { id: dto.supplierId },
+    });
+    if (!supplier) {
+      throw new BadRequestException('Supplier tidak ditemukan.');
+    }
+    return { customer, supplier };
+  }
+
+  private async assertInvoicesWithinOutstanding(
+    dto: CreateCompensationDto,
+    customer: Customer,
+    supplier: Supplier,
+    manager: EntityManager,
+  ): Promise<void> {
+    // Validasi pemilik faktur + sisa tagihan TERKUNCI (FOR UPDATE di
+    // dalam lockInvoiceAndGetOutstandingCents) — pola Payment confirm().
+    for (const line of dto.lines) {
+      const isSales = line.invoiceType === PaymentInvoiceType.SALES;
+      const ownerRows: { party_id: string; invoice_number: string }[] =
+        await manager.query(
+          isSales
+            ? `SELECT customer_id AS party_id, invoice_number FROM sales_invoices WHERE id = $1`
+            : `SELECT supplier_id AS party_id, invoice_number FROM purchase_invoices WHERE id = $1`,
+          [line.invoiceId],
+        );
+      if (ownerRows.length === 0) {
+        throw new BadRequestException('Faktur tidak ditemukan.');
+      }
+      const { party_id: partyId, invoice_number: invoiceNumber } = ownerRows[0];
+      if (isSales && partyId !== customer.id) {
+        throw new BadRequestException(
+          `Faktur penjualan ${invoiceNumber} bukan milik pelanggan ${customer.name}.`,
+        );
+      }
+      if (!isSales && partyId !== supplier.id) {
+        throw new BadRequestException(
+          `Faktur pembelian ${invoiceNumber} bukan milik supplier ${supplier.name}.`,
+        );
+      }
+      const { outstandingCents } =
+        await this.paymentsService.lockInvoiceAndGetOutstandingCents(
+          line.invoiceType,
+          line.invoiceId,
+          manager,
+        );
+      if (toCents(line.amount) > outstandingCents) {
+        throw new BadRequestException(
+          `Nilai barter faktur ${invoiceNumber} melebihi sisa tagihannya (sisa Rp ${fromCents(Math.max(outstandingCents, 0)).toLocaleString('id-ID')}).`,
+        );
+      }
+    }
+  }
+
+  // Urutan baris: penjualan dulu, lalu pembelian — urutan tampil di layar &
+  // cetak.
+  private async writeLines(
+    compensationId: string,
+    dto: CreateCompensationDto,
+    manager: EntityManager,
+  ): Promise<void> {
+    const ordered = [
+      PaymentInvoiceType.SALES,
+      PaymentInvoiceType.PURCHASE,
+    ].flatMap((type) => dto.lines.filter((l) => l.invoiceType === type));
+    await manager.save(
+      CompensationLine,
+      ordered.map((line, i) =>
+        manager.create(CompensationLine, {
+          compensationId,
+          lineOrder: i + 1,
+          invoiceType: line.invoiceType,
+          invoiceId: line.invoiceId,
+          amount: line.amount.toFixed(2),
+        }),
+      ),
+    );
+  }
+
+  private async buildJournalLines(
+    compensationNumber: string,
+    customer: Customer,
+    supplier: Supplier,
+    amount: number,
+    manager: EntityManager,
+  ): Promise<PostJournalLineDto[]> {
+    const apAccountId = await this.accountResolverService.resolveSingleActive(
+      'is_payable_account = true',
+      'Hutang Usaha',
+      manager,
+    );
+    const arAccountId = await this.arAccountResolverService.resolve(
+      customer,
+      manager,
+    );
+    return [
+      {
+        accountId: apAccountId,
+        debit: amount,
+        credit: 0,
+        description: `Hutang ke ${supplier.name} dibarter ${compensationNumber}`,
+      },
+      {
+        accountId: arAccountId,
+        debit: 0,
+        credit: amount,
+        description: `Piutang ${customer.name} dibarter ${compensationNumber}`,
+        customerId: customer.id,
+      },
+    ];
   }
 
   async registerPrint(id: string): Promise<CompensationDetail> {
@@ -356,7 +534,7 @@ export class CompensationsService {
 
     const needsVoidApproval = user.role === Role.OPERATOR;
     const voidPayload = { sourceType: 'COMPENSATION', sourceId: id };
-    const voidContextSummary = `VOID Kompensasi ${existing.compensationNumber} — ${existing.supplierName} / ${existing.customerName} Rp ${existing.amount.toLocaleString('id-ID')}: ${dto.reasonNote}`;
+    const voidContextSummary = `VOID Barter Barang ${existing.compensationNumber} — ${existing.supplierName} / ${existing.customerName} Rp ${existing.amount.toLocaleString('id-ID')}: ${dto.reasonNote}`;
     if (needsVoidApproval && !voidAuthorizationRequestId) {
       await this.stepUpService.requireApproval({
         user,
@@ -467,7 +645,7 @@ export class CompensationsService {
       [id],
     );
     if (rows.length === 0) {
-      throw new BadRequestException('Kompensasi tidak ditemukan.');
+      throw new BadRequestException('Barter barang tidak ditemukan.');
     }
     const lineRows: {
       id: string;
@@ -492,8 +670,34 @@ export class CompensationsService {
         ORDER BY cl.line_order`,
       [id],
     );
+    const header = mapRow(rows[0]);
+    // Baris dokumen VOIDED sudah tidak ikut getAlreadyReducedCents().
+    const countsAsReduced =
+      header.postingStatus === CompensationPostingStatus.POSTED;
+    const outstandingByLine = new Map<string, number>();
+    for (const type of [
+      PaymentInvoiceType.SALES,
+      PaymentInvoiceType.PURCHASE,
+    ]) {
+      const typed = lineRows.filter((r) => r.invoice_type === type);
+      const ids = typed.map((r) => r.invoice_id);
+      const paid = await this.paymentsService.getAlreadyPaidCents(type, ids);
+      const reduced = await this.paymentsService.getAlreadyReducedCents(
+        type,
+        ids,
+      );
+      for (const r of typed) {
+        outstandingByLine.set(
+          r.id,
+          toCents(Number(r.invoice_total)) -
+            (paid.get(r.invoice_id) ?? 0) -
+            (reduced.get(r.invoice_id) ?? 0) +
+            (countsAsReduced ? toCents(Number(r.amount)) : 0),
+        );
+      }
+    }
     return {
-      ...mapRow(rows[0]),
+      ...header,
       lines: lineRows.map((r) => ({
         id: r.id,
         lineOrder: r.line_order,
@@ -503,9 +707,21 @@ export class CompensationsService {
         invoiceDate: r.invoice_date,
         invoiceTotal: Number(r.invoice_total),
         amount: Number(r.amount),
+        outstandingExcludingThis: fromCents(outstandingByLine.get(r.id) ?? 0),
       })),
     };
   }
+}
+
+const VOIDED_MESSAGE = 'Barter barang ini sudah VOID, tidak bisa direvisi.';
+
+function journalDescription(
+  compensationNumber: string,
+  customer: Customer,
+  supplier: Supplier,
+  notes?: string,
+): string {
+  return `Barter barang ${compensationNumber} — ${supplier.name} / ${customer.name}${notes ? ` — ${notes}` : ''}`;
 }
 
 // `compensation_date::text` — hindari pergeseran timezone kolom DATE.

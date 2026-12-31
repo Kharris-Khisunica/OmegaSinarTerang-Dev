@@ -62,7 +62,9 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  confirmed: [batchId: string]
+  'confirmed': [batchId: string]
+  // Dipakai halaman pemanggil untuk bertanya sebelum modal ditutup.
+  'update:dirty': [dirty: boolean]
 }>()
 
 interface CashAccountOption { id: string, code: string, name: string }
@@ -403,6 +405,15 @@ function linesToSubmit() {
     methods: r.methods.map(m => ({ cashAccountId: m.cashAccountId, amount: m.amount }))
   }))
 }
+
+// ---- Perubahan belum disimpan -- dibandingkan dengan isi awal, bukan sekadar
+// "pernah disentuh", supaya mengembalikan isian ke semula tidak bertanya. ---
+function snapshot(): string {
+  return JSON.stringify([paymentDate.value, notes.value.trim(), linesToSubmit()])
+}
+const initialSnapshot = snapshot()
+const isDirty = computed(() => snapshot() !== initialSnapshot || (lineOpen.value && lineDirty.value))
+watch(isDirty, v => emit('update:dirty', v), { immediate: true })
 
 function discrepancyLinesForConfirm() {
   return rows.value

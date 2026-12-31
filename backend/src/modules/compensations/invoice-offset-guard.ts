@@ -29,7 +29,7 @@ export async function assertInvoiceNotOffset(
   );
   if (comp.length > 0) {
     throw new BadRequestException(
-      `Faktur ini sudah dikompensasikan lewat ${comp[0].compensation_number}. VOID Kompensasi itu dulu.`,
+      `Faktur ini sudah dibarter lewat ${comp[0].compensation_number}. VOID Barter Barang itu dulu.`,
     );
   }
   if (invoiceType === 'SALES') {

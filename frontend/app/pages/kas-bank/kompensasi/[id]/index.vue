@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import type { Column } from '~/types/data-table'
+import type { BarterReviseSource } from '~/components/BarterFormModal.vue'
 
-// Detail Kompensasi Hutang-Piutang (KP, 12 Des 2026). Tidak ada revisi —
-// salah input = VOID (jurnal pembalik bertanggal hari ini) + dokumen baru.
+// Detail Barter Barang (KP, 12 Des 2026). "Ubah" = revisi-di-tempat
+// (<BarterFormModal>, 31 Des 2026) dalam jendela backdate; sesudah itu
+// koreksi lewat VOID + entri baru.
 // VOID: dua gerbang, pola Retur Penjualan (UNLOCK_PRINT kalau PRINTED +
 // VOID_DOCUMENT untuk OPERATOR, composables/useDualGateVoid.ts).
-definePageMeta({ title: 'Kompensasi Hutang-Piutang', roles: ['MASTER', 'OPERATOR'] })
+definePageMeta({ title: 'Barter Barang', roles: ['MASTER', 'OPERATOR'] })
 
 type PostingStatus = 'POSTED' | 'VOIDED'
 type PrintStatus = 'NOT_PRINTED' | 'PRINTED' | 'PRINT_CANCELLED'
@@ -17,11 +19,15 @@ interface CompensationLine extends Record<string, unknown> {
   invoiceDate: string
   invoiceTotal: number
   amount: number
+  outstandingExcludingThis: number
 }
 interface CompensationDetail {
   id: string
   compensationNumber: string
   compensationDate: string
+  customerId: string
+  supplierId: string
+  revisionNumber: number
   customerName: string
   supplierName: string
   amount: number
@@ -52,7 +58,7 @@ onMounted(async () => {
   try {
     await load()
   } catch (err) {
-    loadError.value = getErrorMessage(err, 'Gagal memuat kompensasi.')
+    loadError.value = getErrorMessage(err, 'Gagal memuat barter barang.')
   } finally {
     loading.value = false
   }
@@ -63,13 +69,24 @@ const lineColumns: Column<CompensationLine>[] = [
   { key: 'invoiceNumber', label: 'No. Faktur', mono: true },
   { key: 'invoiceDate', label: 'Tanggal', format: v => formatDate(v as string) },
   { key: 'invoiceTotal', label: 'Total Faktur', align: 'right', format: v => rupiah(v as number, { bare: true }) },
-  { key: 'amount', label: 'Dikompensasi', align: 'right', format: v => rupiah(v as number, { bare: true }) }
+  { key: 'amount', label: 'Dibarter', align: 'right', format: v => rupiah(v as number, { bare: true }) }
 ]
 
 function handlePrint() {
   navigateTo(`/kas-bank/kompensasi/${id}/cetak`)
 }
 
+// --- Ubah (revisi-di-tempat) ---------------------------------------------
+const editOpen = ref(false)
+const editSource = ref<BarterReviseSource>()
+
+function openEdit(reason = '') {
+  if (!doc.value) return
+  editSource.value = { ...doc.value, reason }
+  editOpen.value = true
+}
+
+// --- VOID ------------------------------------------------------------------
 const voidOpen = ref(false)
 const voidReasonCode = ref('')
 const voidReasonNote = ref('')
@@ -83,8 +100,8 @@ function openVoidModal(prefillReason = '') {
   voidOpen.value = true
 }
 function handleUnlockPrint(payload: { intent: 'EDIT' | 'VOID', reason: string }) {
-  // Tidak ada Ubah untuk KP (noEdit) — Batal Cetak hanya untuk VOID.
   if (payload.intent === 'VOID') openVoidModal(payload.reason)
+  else openEdit(payload.reason)
 }
 function callVoid(headers?: Record<string, string>) {
   return api.post(
@@ -107,10 +124,10 @@ async function submitVoid() {
   } catch (err) {
     voidOpen.value = true
     if (err instanceof StepUpCancelledError) {
-      voidError.value = 'Persetujuan dibatalkan — kompensasi belum dibatalkan.'
+      voidError.value = 'Persetujuan dibatalkan — barter belum dibatalkan.'
       return
     }
-    voidError.value = getErrorMessage(err, 'Gagal membatalkan kompensasi.')
+    voidError.value = getErrorMessage(err, 'Gagal membatalkan barter barang.')
   } finally {
     voidSubmitting.value = false
   }
@@ -150,7 +167,7 @@ async function submitVoid() {
         color="error"
         variant="subtle"
         icon="i-lucide-ban"
-        title="Kompensasi ini sudah VOID"
+        title="Barter barang ini sudah VOID"
         :description="`${doc.voidReasonCode ?? ''} — ${doc.voidReasonNote ?? ''}`"
       />
 
@@ -161,8 +178,8 @@ async function submitVoid() {
         <DocumentActions
           :posting-status="doc.postingStatus"
           :print-status="doc.printStatus"
-          no-edit
           @print="handlePrint"
+          @edit="openEdit()"
           @void="openVoidModal()"
           @unlock-print="handleUnlockPrint"
         />
@@ -175,6 +192,9 @@ async function submitVoid() {
 
       <div class="text-sm text-muted">
         {{ formatDate(doc.compensationDate) }} · Pelanggan {{ doc.customerName }} · Supplier {{ doc.supplierName }}
+        <template v-if="doc.revisionNumber > 0">
+          · Revisi ke-{{ doc.revisionNumber }}
+        </template>
         <template v-if="doc.createdByName">
           · Dibuat oleh {{ doc.createdByName }}
         </template>
@@ -196,16 +216,22 @@ async function submitVoid() {
 
       <InfoStrip
         :items="[
-          { label: 'Nilai Kompensasi', value: rupiah(doc.amount) },
+          { label: 'Nilai Barter', value: rupiah(doc.amount) },
           { label: 'Jurnal', value: 'Hutang Usaha (D) / Piutang (K)' }
         ]"
       />
     </div>
 
+    <BarterFormModal
+      v-model:open="editOpen"
+      :revise="editSource"
+      @saved="load"
+    />
+
     <UModal
       v-model:open="voidOpen"
-      title="VOID Kompensasi"
-      description="Dokumen tidak dihapus — dibatalkan dengan jurnal pembalik bertanggal hari ini; sisa tagihan kedua faktur kembali seperti sebelum kompensasi."
+      title="VOID Barter Barang"
+      description="Dokumen tidak dihapus — dibatalkan dengan jurnal pembalik bertanggal hari ini; sisa tagihan kedua faktur kembali seperti sebelum barter."
     >
       <template #body>
         <div class="flex flex-col gap-4">

@@ -335,7 +335,7 @@ async function triggerPrint() {
                   v-for="d in invoice.deductions"
                   :key="d.documentNumber"
                 >
-                  {{ d.kind === 'RETUR' ? 'POTONGAN RETUR' : 'KOMPENSASI' }} {{ d.documentNumber }} :
+                  {{ d.kind === 'RETUR' ? 'POTONGAN RETUR' : 'BARTER BARANG' }} {{ d.documentNumber }} :
                   <span class="ml-2">-{{ rupiah(d.amount, { bare: true }) }}</span>
                 </div>
                 <div class="font-bold">

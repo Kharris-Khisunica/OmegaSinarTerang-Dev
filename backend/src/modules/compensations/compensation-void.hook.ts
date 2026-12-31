@@ -27,7 +27,7 @@ export class CompensationVoidHook implements VoidHook, OnModuleInit {
       where: { id: sourceId },
     });
     if (!row) {
-      throw new NotFoundException('Kompensasi tidak ditemukan.');
+      throw new NotFoundException('Barter barang tidak ditemukan.');
     }
   }
 

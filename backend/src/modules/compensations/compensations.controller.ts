@@ -1,4 +1,13 @@
-import { Body, Controller, Get, Param, Post, Query, Req } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Param,
+  Patch,
+  Post,
+  Query,
+  Req,
+} from '@nestjs/common';
 import { Request } from 'express';
 import { Role } from '../../common/enums/role.enum';
 import { Audit } from '../audit/decorators/audit.decorator';
@@ -7,13 +16,14 @@ import { AuthenticatedUser } from '../auth/types/jwt-payload.interface';
 import { CompensationsService } from './compensations.service';
 import { CompensationQueryDto } from './dto/compensation-query.dto';
 import { CreateCompensationDto } from './dto/create-compensation.dto';
+import { ReviseCompensationDto } from './dto/revise-compensation.dto';
 import { VoidCompensationDto } from './dto/void-compensation.dto';
 
 interface RequestWithUser extends Request {
   user: AuthenticatedUser;
 }
 
-// Kompensasi Hutang-Piutang (KP, 12 Des 2026). Write MASTER+OPERATOR (pola
+// Barter Barang (KP, 12 Des 2026). Write MASTER+OPERATOR (pola
 // Payment, CLAUDE.md §5), baca semua role.
 @Controller('compensations')
 export class CompensationsController {
@@ -34,6 +44,23 @@ export class CompensationsController {
   @Post()
   create(@Body() dto: CreateCompensationDto, @Req() req: RequestWithUser) {
     return this.compensationsService.create(dto, req.user);
+  }
+
+  // x-authorization-request-id -> UNLOCK_PRINT intent EDIT (hanya PRINTED).
+  @Roles(Role.MASTER, Role.OPERATOR)
+  @Audit('REVISE', 'compensations')
+  @Patch(':id/revise')
+  revise(
+    @Param('id') id: string,
+    @Body() dto: ReviseCompensationDto,
+    @Req() req: RequestWithUser,
+  ) {
+    return this.compensationsService.reviseCompensation(
+      id,
+      dto,
+      req.user,
+      headerValue(req, 'x-authorization-request-id'),
+    );
   }
 
   @Audit('PRINT', 'compensations')

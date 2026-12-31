@@ -386,7 +386,7 @@ export class PaymentsService {
    * SUM(payments.allocated_amount) per faktur, hanya dari payment_batches yang
    * BELUM di-VOID — dasar "sisa faktur" bersama findOpenInvoices() di atas.
    */
-  private async getAlreadyPaidCents(
+  async getAlreadyPaidCents(
     invoiceType: PaymentInvoiceType,
     invoiceIds: string[],
     runner: QueryRunner = this.dataSource,

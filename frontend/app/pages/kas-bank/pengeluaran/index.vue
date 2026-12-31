@@ -22,6 +22,8 @@ const { format: rupiah } = useRupiah()
 const table = ref()
 const selectedRow = ref<PaymentRow | null>(null)
 const entriOpen = ref(false)
+const entriDirty = ref(false)
+const { onOpenChange: onEntriOpenChange } = useUnsavedGuard(entriOpen, entriDirty)
 
 const columns: Column<PaymentRow>[] = [
   { key: 'batchNumber', label: 'No. Batch', mono: true },
@@ -113,13 +115,15 @@ function onConfirmed(batchId: string) {
     </DataTable>
 
     <UModal
-      v-model:open="entriOpen"
+      :open="entriOpen"
       title="Entri Pengeluaran Kas"
       :ui="{ content: 'sm:max-w-4xl' }"
+      @update:open="onEntriOpenChange"
     >
       <template #body>
         <PaymentAllocationForm
           invoice-type="PURCHASE"
+          @update:dirty="(v: boolean) => (entriDirty = v)"
           @confirmed="onConfirmed"
         />
       </template>

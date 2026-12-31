@@ -261,7 +261,7 @@ export class DailyReportService {
       ...(await this.items(
         runner,
         `SELECT c.name AS label,
-                si.invoice_number || ' — kompensasi ' || co.compensation_number AS detail,
+                si.invoice_number || ' — barter barang ' || co.compensation_number AS detail,
                 SUM(cl.amount) AS amount
            FROM compensation_lines cl
            JOIN compensations co ON co.id = cl.compensation_id

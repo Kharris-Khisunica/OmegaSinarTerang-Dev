@@ -53,7 +53,7 @@ const DOC_TYPE_OPTIONS = [
   { label: 'Mutasi Gudang (GD)', value: 'WAREHOUSE_MUTATION' },
   { label: 'Surat Jalan (SJ)', value: 'DELIVERY_ORDER' },
   { label: 'Retur Penjualan (RJ)', value: 'SALES_RETURN' },
-  { label: 'Kompensasi Hutang-Piutang (KP)', value: 'COMPENSATION' },
+  { label: 'Barter Barang (KP)', value: 'COMPENSATION' },
   { label: 'Retur Pembelian (RB)', value: 'PURCHASE_RETURN' },
   { label: 'Penerimaan Kas (PAY)', value: 'PAYMENT' },
   { label: 'Pengeluaran Kas (PH)', value: 'PAYMENT_OUT' },
