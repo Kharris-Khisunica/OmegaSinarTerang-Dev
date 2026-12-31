@@ -52,7 +52,25 @@ import {
   SalesInvoiceReviewStatus,
 } from './entities/sales-invoice.entity';
 
-const SORTABLE_COLUMNS = ['invoiceNumber', 'invoiceDate', 'createdAt'] as const;
+const SORTABLE_COLUMNS = [
+  'invoiceNumber',
+  'customerId',
+  'salesChannel',
+  'salesOrderNumber',
+  'invoiceDate',
+  'totalAmount',
+  'postingStatus',
+  'reviewStatus',
+  'createdAt',
+] as const;
+// Kolom layar yang isinya dari tabel lain -- diurutkan menurut teks yang
+// tampil, bukan UUID.
+const SORT_SUBQUERY: Record<string, string> = {
+  customerId:
+    '(SELECT c.name FROM customers c WHERE c.id = invoice.customerId)',
+  salesOrderNumber:
+    '(SELECT so.order_number FROM sales_orders so WHERE so.id = invoice.salesOrderId)',
+};
 
 export interface CreateSalesInvoiceResult {
   salesInvoice: SalesInvoice;
@@ -505,9 +523,20 @@ export class SalesInvoicesService {
       qb.andWhere('invoice.invoiceDate = :date', { date: query.date });
     }
 
-    qb.orderBy(`invoice.${sortColumn}`, sortDir)
-      .skip((page - 1) * limit)
-      .take(limit);
+    if (SORT_SUBQUERY[sortColumn]) {
+      qb.addSelect(SORT_SUBQUERY[sortColumn], 'sort_key').orderBy(
+        'sort_key',
+        sortDir,
+        'NULLS LAST',
+      );
+    } else {
+      qb.orderBy(`invoice.${sortColumn}`, sortDir);
+    }
+    // Pemutus seri: tanpa ini baris bernilai sama bisa pindah halaman.
+    if (sortColumn !== 'invoiceNumber') {
+      qb.addOrderBy('invoice.invoiceNumber', 'DESC');
+    }
+    qb.skip((page - 1) * limit).take(limit);
 
     const [data, total] = await qb.getManyAndCount();
     await this.attachSalesOrderNumbers(data);

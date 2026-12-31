@@ -321,6 +321,33 @@ describe('DocumentContinuityService', () => {
     expect(result.rows[0].party).toContain('->');
   });
 
+  it('nomor yang diganti (RENUMBER) terjelaskan, bukan lubang', async () => {
+    await dataSource.query(
+      `INSERT INTO document_counters (doc_type, period, last_number)
+       VALUES ('PAYMENT', '3107', 2)
+       ON CONFLICT (doc_type, period) DO UPDATE SET last_number = 2`,
+    );
+    const audit: { id: string }[] = await dataSource.query(
+      `INSERT INTO audit_logs (action, entity, before_data, after_data)
+       VALUES ('RENUMBER', 'payment_batches',
+               '{"documentNumber":"PAY/RM01-31070001"}',
+               '{"documentNumber":"PH/RM01-31070001"}') RETURNING id`,
+    );
+    try {
+      const result = await service.getContinuity('PAYMENT', 2031, 7);
+      expect(result.rows.map((r) => r.status)).toEqual([
+        'RENUMBERED',
+        'MISSING',
+      ]);
+      expect(result.rows[0].voidReasonNote).toContain('PH/RM01-31070001');
+      expect(result.summary.gapCount).toBe(1);
+    } finally {
+      await dataSource.query(`DELETE FROM audit_logs WHERE id = $1`, [
+        audit[0].id,
+      ]);
+    }
+  });
+
   it('Sales Order ditolak — keputusan 29 Juli, tidak masuk laporan ini', async () => {
     expect(() => assertDocumentContinuityType('SALES_ORDER')).toThrow();
     await expect(

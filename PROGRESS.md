@@ -4772,6 +4772,32 @@ Ditemukan saat menelusuri pembayaran supplier di salinan data klien. Migration `
 
 ---
 
+### Master melewati persetujuan (31 Des 2026)
+
+*Keputusan user, belum dikonfirmasi ulang ke klien. Aturan di CLAUDE.md §5.* Tanpa migration.
+
+- `StepUpService.requireApproval()`: MASTER langsung lolos untuk 4 jenis aksi; jejaknya ditulis
+  `recordMasterOverride()` saat eksekusi, ikut rollback kalau dokumennya gagal.
+- FE: penanda "Override Master" di Antrian Persetujuan; teks di Mutasi Gudang & Pengaturan.
+- Test lama yang memakai MASTER untuk membuktikan 412 dipindah ke OPERATOR; test override baru di
+  `step-up`, `payments`, `sales-invoices`. Keempat aksi diuji lewat API (operator 412, master 201).
+
+---
+
+### Nomor kas dipisah, sort, checkbox retur (31 Des 2026)
+
+- **Nomor**: Penerimaan Kas tetap `PAY`, Pengeluaran Kas `PH` (`PAYMENT_OUT`). Migration
+  `1785080602999` mengganti nomor Pengeluaran Kas yang terlanjur `PAY` (plus teks jurnalnya);
+  nomor `PAY` yang ditinggalkan tampil "Ganti Nomor" di Laporan Kontinuitas (dibaca dari
+  `audit_logs` `RENUMBER`), tidak dipakai ulang.
+- **Sort**: backend mengabaikan `sortBy` (Penerimaan/Pengeluaran Kas) atau hanya mengenal 3
+  kolom (Faktur Penjualan). Sekarang semua kolom kedua daftar itu bisa. `DataTable`: klik ulang
+  = naik <-> turun, kembali ke halaman 1.
+- **Masih sama masalahnya** di daftar lain (kolom di luar nomor/tanggal/waktu diabaikan
+  backend): Faktur Pembelian, Order Penjualan, Surat Jalan, kedua Retur, Mutasi Gudang, Biaya
+  Operasional, Pindah Buku, Pelunasan Kasbon, Kompensasi, Jurnal, Stok Opname.
+- **Checkbox retur** (beli & jual): lebih besar, garis hijau tebal, baris tercentang disorot.
+
 ## 5. UAT Mingguan
 
 Diikuti **Master dan operator**. Operator wajib ikut sejak minggu pertama — dialah yang menemukan hambatan input.

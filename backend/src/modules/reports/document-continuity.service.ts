@@ -129,10 +129,25 @@ export class DocumentContinuityService {
            RIGHT(t.${config.numberColumn}, 4)::int AS seq
          FROM ${config.table} t
          WHERE RIGHT(t.${config.numberColumn}, 8) LIKE $1
+           ${config.filterExpression ? `AND ${config.filterExpression}` : ''}
          ORDER BY seq ASC`,
         [`${period}____`],
       );
       const bySeq = new Map(existingRows.map((r) => [Number(r.seq), r]));
+
+      // Nomor yang ditinggalkan karena dokumennya diberi nomor baru (migration
+      // SplitPaymentOutNumbering) -- terjelaskan, jadi bukan lubang.
+      const renumberedRows: { seq: number; old: string; new: string }[] =
+        await manager.query(
+          `SELECT RIGHT(before_data->>'documentNumber', 4)::int AS seq,
+                  before_data->>'documentNumber' AS old,
+                  after_data->>'documentNumber' AS new
+             FROM audit_logs
+            WHERE action = 'RENUMBER' AND entity = $1
+              AND before_data->>'documentNumber' LIKE $2`,
+          [config.table, `${DOCUMENT_PREFIXES[type]}/%-${period}____`],
+        );
+      const renumbered = new Map(renumberedRows.map((r) => [r.seq, r]));
 
       const prefix = DOCUMENT_PREFIXES[type];
       let storeCode: string | null = null;
@@ -149,6 +164,19 @@ export class DocumentContinuityService {
             amount: existing.amount,
             voidReasonCode: existing.void_reason_code,
             voidReasonNote: existing.void_reason_note,
+            isGap: false,
+          });
+        } else if (renumbered.has(seq)) {
+          const moved = renumbered.get(seq)!;
+          rows.push({
+            seq,
+            documentNumber: moved.old,
+            documentDate: null,
+            status: 'RENUMBERED',
+            party: null,
+            amount: null,
+            voidReasonCode: null,
+            voidReasonNote: `Nomor diganti menjadi ${moved.new}.`,
             isGap: false,
           });
         } else {

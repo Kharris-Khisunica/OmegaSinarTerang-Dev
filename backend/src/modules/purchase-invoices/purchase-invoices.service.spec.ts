@@ -1590,7 +1590,7 @@ describe('PurchaseInvoicesService', () => {
 
       let authorizationRequestId: string;
       try {
-        await service.reviseInvoice(invoice.id, dto, masterUser, undefined);
+        await service.reviseInvoice(invoice.id, dto, operatorUser, undefined);
         throw new Error('Seharusnya 412.');
       } catch (err) {
         expect((err as HttpException).getStatus()).toBe(412);
@@ -1606,7 +1606,7 @@ describe('PurchaseInvoicesService', () => {
       const revised = await service.reviseInvoice(
         invoice.id,
         dto,
-        masterUser,
+        operatorUser,
         authorizationRequestId,
       );
       expect(revised.printStatus).toBe(

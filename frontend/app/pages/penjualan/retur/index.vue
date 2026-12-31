@@ -441,6 +441,12 @@ function qtyExceedsRemaining(row: CandidateRow): boolean {
   return (row.qtyReturn ?? 0) > row.remainingQtyInput + QTY_EPSILON
 }
 
+// Baris tercentang disorot supaya barang yang akan diretur langsung terlihat
+// (feedback 31 Des 2026). `!` perlu: zebra odd:bg-* lebih spesifik.
+function candidateRowClass(row: Record<string, unknown>): string {
+  return (row as unknown as CandidateRow).checked ? 'bg-primary/15!' : ''
+}
+
 const candidateColumns: Column<CandidateRow>[] = [
   { key: 'checked', label: '', slot: 'checkedCell', width: '2.5rem' },
   { key: 'productId', label: 'Produk', format: v => productLabel(v as string) },
@@ -1101,6 +1107,7 @@ onMounted(async () => {
             v-else-if="invoiceDetail"
             :rows="candidates as unknown as Record<string, unknown>[]"
             :columns="candidateColumns as Column<Record<string, unknown>>[]"
+            :row-class="candidateRowClass"
             dense
             zebra
             :searchable="false"
@@ -1110,6 +1117,8 @@ onMounted(async () => {
               <UCheckbox
                 v-model="(row as unknown as CandidateRow).checked"
                 :disabled="(row as unknown as CandidateRow).remainingQtyInput <= 0"
+                size="xl"
+                :ui="(row as unknown as CandidateRow).remainingQtyInput > 0 ? { base: 'ring-2 ring-primary' } : {}"
               />
             </template>
             <template #qtyCell="{ row }">

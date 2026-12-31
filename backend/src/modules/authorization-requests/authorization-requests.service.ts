@@ -27,6 +27,9 @@ import {
  */
 export const STEP_UP_TTL_MINUTES = 15;
 
+export const MASTER_OVERRIDE_REASON =
+  'Dijalankan langsung oleh Master (tanpa persetujuan orang kedua).';
+
 function addMinutes(date: Date, minutes: number): Date {
   return new Date(date.getTime() + minutes * 60_000);
 }
@@ -64,6 +67,44 @@ export class AuthorizationRequestsService {
       expiresAt: addMinutes(now, STEP_UP_TTL_MINUTES),
     });
     return repo.save(entity);
+  }
+
+  /**
+   * Jejak aksi yang dijalankan MASTER tanpa persetujuan orang kedua: satu
+   * baris EXECUTED dengan requester = approver, plus audit_logs. Ikut
+   * transaction dokumennya (`manager` wajib). approve() tetap menolak
+   * menyetujui permintaan sendiri — ini bukan jalan memutarnya, hanya
+   * dipanggil StepUpService untuk role MASTER.
+   */
+  async recordMasterOverride(
+    user: AuthenticatedUser,
+    action: Pick<
+      CreateAuthorizationRequestDto,
+      'actionType' | 'payload' | 'contextSummary'
+    >,
+    manager: EntityManager,
+  ): Promise<void> {
+    const repo = this.repoFor(manager);
+    const now = new Date();
+    const saved = await repo.save(
+      repo.create({
+        requesterId: user.sub,
+        approverId: user.sub,
+        actionType: action.actionType,
+        payload: action.payload,
+        contextSummary: action.contextSummary,
+        reason: MASTER_OVERRIDE_REASON,
+        status: AuthorizationRequestStatus.EXECUTED,
+        expiresAt: now,
+        approvedAt: now,
+        executedAt: now,
+      }),
+    );
+    await manager.query(
+      `INSERT INTO audit_logs (user_id, action, entity, entity_id, after_data)
+       VALUES ($1, 'MASTER_OVERRIDE', 'authorization_requests', $2, $3)`,
+      [user.sub, saved.id, JSON.stringify(action)],
+    );
   }
 
   async findPending(): Promise<AuthorizationRequest[]> {

@@ -11,6 +11,8 @@ export interface DocumentContinuityConfig {
   /** Ekspresi SQL (alias `t`) — boleh NULL::numeric kalau dokumen tidak menyentuh uang. */
   amountExpression: string;
   label: string;
+  /** Kondisi SQL tambahan (alias `t`) — untuk dua deret nomor dalam satu tabel. */
+  filterExpression?: string;
 }
 
 /**
@@ -116,7 +118,18 @@ export const DOCUMENT_CONTINUITY_TYPES: Partial<
     // §2.12, lihat komentar entity PaymentBatch). NULL dengan sengaja.
     partyExpression: 'NULL::text',
     amountExpression: 't.total_amount',
-    label: 'Pembayaran (PAY)',
+    label: 'Penerimaan Kas (PAY)',
+    filterExpression: "t.batch_number LIKE 'PAY/%'",
+  },
+  PAYMENT_OUT: {
+    table: 'payment_batches',
+    numberColumn: 'batch_number',
+    dateColumn: 'payment_date',
+    statusExpression: 't.posting_status',
+    partyExpression: 'NULL::text',
+    amountExpression: 't.total_amount',
+    label: 'Pengeluaran Kas (PH)',
+    filterExpression: "t.batch_number LIKE 'PH/%'",
   },
   COMPENSATION: {
     table: 'compensations',

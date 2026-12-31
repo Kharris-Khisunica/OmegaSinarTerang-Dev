@@ -1,10 +1,24 @@
 import { Injectable } from '@nestjs/common';
 import { EntityManager } from 'typeorm';
+import { Role } from '../../common/enums/role.enum';
 import { ActionType } from '../../modules/authorization-requests/action-type.enum';
 import { AuthorizationRequestsService } from '../../modules/authorization-requests/authorization-requests.service';
 import { StepUpNotReadyError } from '../../modules/authorization-requests/step-up-not-ready.error';
 import { stepUpRequiredException } from '../../modules/authorization-requests/step-up-response';
 import { AuthenticatedUser } from '../../modules/auth/types/jwt-payload.interface';
+
+/**
+ * Aksi yang boleh langsung dijalankan MASTER tanpa orang kedua (keputusan user
+ * 31 Des 2026). Daftar eksplisit: jenis aksi baru tidak otomatis ikut bebas.
+ * VOID_DOCUMENT tidak perlu di sini — pemanggilnya hanya meminta persetujuan
+ * untuk OPERATOR.
+ */
+const MASTER_OVERRIDE_ACTIONS: ReadonlySet<ActionType> = new Set([
+  ActionType.CASH_OUTFLOW,
+  ActionType.SELL_BELOW_COST,
+  ActionType.UNLOCK_PRINT,
+  ActionType.BS_TO_STORE,
+]);
 
 export interface RequireApprovalParams {
   user: AuthenticatedUser;
@@ -49,6 +63,24 @@ export class StepUpService {
       authorizationRequestId,
       manager,
     } = params;
+
+    if (
+      user.role === Role.MASTER &&
+      !authorizationRequestId &&
+      MASTER_OVERRIDE_ACTIONS.has(actionType)
+    ) {
+      // Tanpa `manager` = pemeriksaan awal sebelum transaction. Jejaknya
+      // ditulis saat eksekusi, di transaction dokumen, supaya tidak ada
+      // catatan override untuk aksi yang akhirnya gagal.
+      if (manager) {
+        await this.authorizationRequestsService.recordMasterOverride(
+          user,
+          { actionType, payload, contextSummary },
+          manager,
+        );
+      }
+      return;
+    }
 
     if (!authorizationRequestId) {
       const created = await this.authorizationRequestsService.create(

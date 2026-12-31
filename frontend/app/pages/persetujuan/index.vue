@@ -239,6 +239,13 @@ async function onReject(row: AuthorizationRequest) {
               >
                 {{ STATUS_META[effectiveStatus(row)].label }}
               </UBadge>
+              <UBadge
+                v-if="row.approverId && row.approverId === row.requesterId"
+                color="warning"
+                variant="subtle"
+              >
+                Override Master
+              </UBadge>
               <span v-if="hasLiveTtl(row) && effectiveStatus(row) !== 'EXPIRED'">
                 Kedaluwarsa dalam {{ countdownLabel(row.expiresAt) }}
               </span>

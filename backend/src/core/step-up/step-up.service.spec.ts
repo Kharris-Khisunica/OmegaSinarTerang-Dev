@@ -230,4 +230,99 @@ describe('StepUpService — kontrak 412 identik dengan StepUpGuard', () => {
     const secondBody = secondException!.getResponse() as StepUpRequiredBody;
     expect(secondBody.message).toMatch(/sekali pakai/i);
   });
+
+  describe('override MASTER', () => {
+    const masterActor = () => ({
+      sub: masterUserId,
+      username: 'master',
+      role: Role.MASTER,
+    });
+    const rowsOfMaster = () =>
+      dataSource
+        .getRepository(AuthorizationRequest)
+        .find({ where: { requesterId: masterUserId } });
+
+    it.each([
+      ActionType.CASH_OUTFLOW,
+      ActionType.SELL_BELOW_COST,
+      ActionType.UNLOCK_PRINT,
+      ActionType.BS_TO_STORE,
+    ])(
+      '%s: langsung lolos, tercatat EXECUTED + audit_logs',
+      async (actionType) => {
+        const params = {
+          user: masterActor(),
+          actionType,
+          payload: { uji: actionType },
+          contextSummary: `Override ${actionType}`,
+        };
+        const before = (await rowsOfMaster()).length;
+
+        // Pemeriksaan awal (tanpa manager): lolos, belum ada catatan.
+        await stepUpService.requireApproval(params);
+        expect(await rowsOfMaster()).toHaveLength(before);
+
+        await dataSource.transaction((manager) =>
+          stepUpService.requireApproval({ ...params, manager }),
+        );
+        const row = (await rowsOfMaster()).find(
+          (r) => r.actionType === (actionType as string),
+        );
+        expect(row).toBeDefined();
+        createdRequestIds.push(row!.id);
+        expect(row!.status).toBe('EXECUTED');
+        expect(row!.approverId).toBe(masterUserId);
+        expect(row!.executedAt).not.toBeNull();
+        const audit: { after_data: { payload: unknown } }[] =
+          await dataSource.query(
+            `SELECT after_data FROM audit_logs
+              WHERE action = 'MASTER_OVERRIDE' AND entity_id = $1 AND user_id = $2`,
+            [row!.id, masterUserId],
+          );
+        expect(audit).toHaveLength(1);
+        expect(audit[0].after_data.payload).toEqual({ uji: actionType });
+      },
+    );
+
+    it('transaction gagal -> catatan override ikut rollback', async () => {
+      const before = (await rowsOfMaster()).length;
+      await expect(
+        dataSource.transaction(async (manager) => {
+          await stepUpService.requireApproval({
+            user: masterActor(),
+            actionType: ActionType.CASH_OUTFLOW,
+            payload: { amount: 1 },
+            contextSummary: 'Override yang gagal',
+            manager,
+          });
+          throw new Error('gagal simpan');
+        }),
+      ).rejects.toThrow('gagal simpan');
+      expect(await rowsOfMaster()).toHaveLength(before);
+    });
+
+    it('OPERATOR dan SUPERVISOR tetap 412', async () => {
+      for (const [sub, role] of [
+        [operatorUserId, Role.OPERATOR],
+        [supervisorUserId, Role.SUPERVISOR],
+      ] as const) {
+        let status = 0;
+        try {
+          await stepUpService.requireApproval({
+            user: { sub, username: 'u', role },
+            actionType: ActionType.CASH_OUTFLOW,
+            payload: { amount: 1 },
+            contextSummary: 'Bukan master',
+          });
+        } catch (err) {
+          status = (err as HttpException).getStatus();
+          createdRequestIds.push(
+            ((err as HttpException).getResponse() as StepUpRequiredBody)
+              .authorizationRequestId,
+          );
+        }
+        expect(status).toBe(412);
+      }
+    });
+  });
 });

@@ -436,6 +436,12 @@ function qtyExceedsAvailable(row: CandidateRow): boolean {
   return (row.qtyInput ?? 0) * factor > row.qtyAvailable
 }
 
+// Baris tercentang disorot supaya barang yang akan diretur langsung terlihat
+// (feedback 31 Des 2026). `!` perlu: zebra odd:bg-* lebih spesifik.
+function candidateRowClass(row: Record<string, unknown>): string {
+  return (row as unknown as CandidateRow).checked ? 'bg-primary/15!' : ''
+}
+
 const candidateColumns: Column<CandidateRow>[] = [
   { key: 'checked', label: '', slot: 'checkedCell', width: '2.5rem' },
   { key: 'displayName', label: 'Produk' },
@@ -852,13 +858,18 @@ onMounted(async () => {
             v-else
             :rows="candidates as unknown as Record<string, unknown>[]"
             :columns="candidateColumns as Column<Record<string, unknown>>[]"
+            :row-class="candidateRowClass"
             dense
             zebra
             :searchable="false"
             :empty-text="'< Tidak Ada Barang Rusak Untuk Ditampilkan >'"
           >
             <template #checkedCell="{ row }">
-              <UCheckbox v-model="(row as unknown as CandidateRow).checked" />
+              <UCheckbox
+                v-model="(row as unknown as CandidateRow).checked"
+                size="xl"
+                :ui="{ base: 'ring-2 ring-primary' }"
+              />
             </template>
             <template #qtyCell="{ row }">
               <template v-if="(row as unknown as CandidateRow).checked">

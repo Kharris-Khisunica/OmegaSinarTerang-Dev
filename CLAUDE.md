@@ -122,7 +122,8 @@ transaksi. Cabang kedua = proyek terpisah berskala minggu, bukan setelan.
    | Surat Jalan | `SJ` | plan |
    | Retur Penjualan | `RJ` | plan |
    | Retur Pembelian | `RB` | plan |
-   | Pembayaran | `PAY` | plan |
+   | Penerimaan Kas | `PAY` | plan |
+   | Pengeluaran Kas (pembayaran hutang) | `PH` | 31 Des 2026, deret sendiri; `source_type` jurnal tetap `PAYMENT` |
    | Jurnal Manual | `JE` | plan |
    | Kompensasi Hutang-Piutang | `KP` | 12 Des 2026 (§3 "Lain-lain") |
 
@@ -207,7 +208,7 @@ transaksi. Cabang kedua = proyek terpisah berskala minggu, bukan setelan.
     tercatat di `audit_logs`, dan bulan yang pernah dibuka diberi penanda permanen di
     daftar periode. Layar wajib memperingatkan bahwa laporan yang sudah diserahkan bisa berubah.
 
-16. **Kunci cetak.** Berlaku untuk **8 dokumen**: `JL`, `B1`, `GD`, `SJ`, `RJ`, `RB`, `PAY`,
+16. **Kunci cetak.** Berlaku untuk **8 dokumen**: `JL`, `B1`, `GD`, `SJ`, `RJ`, `RB`, `PAY`/`PH`,
     `KP` *(Kompensasi, ditambah 12 Des 2026)*.
     **Sales Order (`SO`) tidak ikut** — keputusan 29 Juli. SO bukan dokumen yang mengikat
     uang atau stok.
@@ -276,7 +277,7 @@ transaksi. Cabang kedua = proyek terpisah berskala minggu, bukan setelan.
       revise`. Faktur asal (RJ) / supplier (RB) **tidak bisa diganti** — jalan keluarnya
       VOID + retur baru. RJ yang barang Bad Stock-nya sudah keluar (diretur ke supplier/
       dipindah) tidak bisa direvisi maupun di-VOID. VOID retur: pola dua gerbang Faktur.
-    - **Batch Pembayaran (`PAY`)** memakai mesin yang sama sejak 9 Des 2026 *(keputusan
+    - **Batch Pembayaran (`PAY`/`PH`)** memakai mesin yang sama sejak 9 Des 2026 *(keputusan
       user, belum dikonfirmasi ulang ke klien)*: `PATCH /payments/:id/revise`. Tanggal,
       catatan, baris faktur, metode, dan tanda lunas boleh diganti; **arah (Penerimaan/
       Pengeluaran) tidak** — jalan keluarnya VOID + entri baru. `CASH_OUTFLOW` dievaluasi
@@ -867,6 +868,14 @@ Di layar Pengeluaran Kas: **satu persetujuan per entri** (31 Des 2026), mencakup
 akun yang wajib persetujuan; payload mengikat faktur + akun + nominal tiap baris. Ambang
 dibandingkan dengan **total per akun**. Revisi memakai header sendiri
 (`x-cash-outflow-authorization-request-id`), terpisah dari `UNLOCK_PRINT`.
+
+**MASTER tidak menunggu persetujuan** *(31 Des 2026, keputusan user, belum dikonfirmasi ulang ke
+klien)* untuk `CASH_OUTFLOW`, `SELL_BELOW_COST`, `UNLOCK_PRINT`, `BS_TO_STORE` — daftar eksplisit di
+`StepUpService`, jenis aksi baru tidak otomatis ikut. Setiap override tercatat di dalam transaction
+dokumennya: baris `authorization_requests` berstatus `EXECUTED` (requester = approver) + `audit_logs`
+`MASTER_OVERRIDE`. Alasan wajib, kunci cetak/nomor revisi, dan batas backdate tetap berlaku. MASTER
+tetap **tidak bisa menyetujui permintaan miliknya sendiri** lewat antrian; SUPERVISOR dan OPERATOR
+tidak berubah.
 
 ---
 

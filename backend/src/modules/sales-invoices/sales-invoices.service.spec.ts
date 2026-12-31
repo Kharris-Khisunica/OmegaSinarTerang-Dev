@@ -361,6 +361,10 @@ describe('SalesInvoicesService', () => {
     await dataSource.query('DELETE FROM audit_logs WHERE user_id = ANY($1)', [
       testUserIds,
     ]);
+    await dataSource.query(
+      'DELETE FROM authorization_requests WHERE requester_id = ANY($1)',
+      [testUserIds],
+    );
     await dataSource.query('DELETE FROM users WHERE id = ANY($1)', [
       testUserIds,
     ]);
@@ -712,7 +716,7 @@ describe('SalesInvoicesService', () => {
     // Diskon 5.000 -> bersih 10.500/pcs, masih di atas harga pokok.
     const ok = await service.create(
       { ...base, invoiceDiscountAmount: 5000 },
-      masterUser,
+      operatorUser,
       undefined,
     );
     createdInvoiceIds.push(ok.salesInvoice.id);
@@ -724,10 +728,10 @@ describe('SalesInvoicesService', () => {
       (authorizationRequestId) =>
         service.create(
           { ...base, invoiceDiscountAmount: 20000 },
-          masterUser,
+          operatorUser,
           authorizationRequestId,
         ),
-      masterUser,
+      operatorUser,
     );
     createdInvoiceIds.push(approved.salesInvoice.id);
     expect(Number(approved.salesInvoice.totalAmount)).toBe(90000);
@@ -856,8 +860,8 @@ describe('SalesInvoicesService', () => {
 
     const created = await unlockAndRetry(
       (authorizationRequestId) =>
-        service.create(dto, masterUser, authorizationRequestId),
-      masterUser,
+        service.create(dto, operatorUser, authorizationRequestId),
+      operatorUser,
     );
     createdInvoiceIds.push(created.salesInvoice.id);
     expect(Number(created.salesInvoice.totalAmount)).toBe(500000);
@@ -922,12 +926,12 @@ describe('SalesInvoicesService', () => {
 
     const countBefore: { count: string }[] = await dataSource.query(
       `SELECT COUNT(*)::text AS count FROM authorization_requests WHERE requester_id = $1 AND action_type = 'SELL_BELOW_COST'`,
-      [masterUserId],
+      [operatorUserId],
     );
 
     let stepUpBody: StepUpRequiredBody | undefined;
     try {
-      await service.create(dto, masterUser, undefined);
+      await service.create(dto, operatorUser, undefined);
       throw new Error('Seharusnya 412.');
     } catch (err) {
       expect((err as HttpException).getStatus()).toBe(412);
@@ -948,7 +952,7 @@ describe('SalesInvoicesService', () => {
     // bukan 3.
     const countAfterFirstCall: { count: string }[] = await dataSource.query(
       `SELECT COUNT(*)::text AS count FROM authorization_requests WHERE requester_id = $1 AND action_type = 'SELL_BELOW_COST'`,
-      [masterUserId],
+      [operatorUserId],
     );
     expect(Number(countAfterFirstCall[0].count)).toBe(
       Number(countBefore[0].count) + 1,
@@ -960,7 +964,7 @@ describe('SalesInvoicesService', () => {
     );
     const result = await service.create(
       dto,
-      masterUser,
+      operatorUser,
       authorizationRequestId,
     );
     createdInvoiceIds.push(result.salesInvoice.id);
@@ -969,7 +973,7 @@ describe('SalesInvoicesService', () => {
     // Retry dengan header yang sudah disetujui TIDAK membuat baris baru.
     const countAfterRetry: { count: string }[] = await dataSource.query(
       `SELECT COUNT(*)::text AS count FROM authorization_requests WHERE requester_id = $1 AND action_type = 'SELL_BELOW_COST'`,
-      [masterUserId],
+      [operatorUserId],
     );
     expect(countAfterRetry[0].count).toBe(countAfterFirstCall[0].count);
   });
@@ -1531,42 +1535,44 @@ describe('SalesInvoicesService', () => {
       expect(await countMasterRequests()).toBe(before);
     });
 
-    it('VOID oleh MASTER faktur yang sudah dicetak tanpa unlock -> 412 intent VOID; approve + retry -> sukses (MASTER tidak pernah diminta VOID_DOCUMENT)', async () => {
+    it('VOID oleh MASTER faktur yang sudah dicetak -> langsung jalan tanpa approval, tercatat sebagai override UNLOCK_PRINT', async () => {
       const { invoice } = await createSimpleInvoice();
       await service.registerPrint(invoice.id);
       const before = await countMasterRequests();
 
-      const body = await expectStepUp412(
+      // Alasan tetap wajib walau MASTER.
+      await expect(
         service.voidInvoice(
           invoice.id,
-          { reasonCode: 'SALAH_INPUT', reasonNote: 'Faktur dicetak, salah' },
+          { reasonCode: 'SALAH_INPUT', reasonNote: '' },
           masterUser,
           undefined,
           undefined,
         ),
-      );
-      expect(await actionTypeOf(body.authorizationRequestId)).toBe(
-        'UNLOCK_PRINT',
-      );
-      createdRequestIds.push(body.authorizationRequestId);
-      await authorizationRequestsService.approve(
-        body.authorizationRequestId,
-        supervisorUser,
-      );
+      ).rejects.toThrow(/Alasan wajib/);
 
       const voided = await service.voidInvoice(
         invoice.id,
         { reasonCode: 'SALAH_INPUT', reasonNote: 'Faktur dicetak, salah' },
         masterUser,
-        body.authorizationRequestId,
+        undefined,
         undefined,
       );
       expect(voided.postingStatus).toBe(SalesInvoicePostingStatus.VOIDED);
       expect(voided.printStatus).toBe(SalesInvoicePrintStatus.PRINT_CANCELLED);
 
-      // MASTER tidak pernah diminta VOID_DOCUMENT -> hanya SATU
-      // authorization_request baru yang dibuat untuk VOID ini (UNLOCK_PRINT).
+      // Tidak ada permintaan yang menunggu: tepat satu catatan override.
       expect(await countMasterRequests()).toBe(before + 1);
+      const overrides: { action_type: string; status: string }[] =
+        await dataSource.query(
+          `SELECT action_type, status FROM authorization_requests
+            WHERE requester_id = $1 AND approver_id = $1
+              AND payload->>'sourceId' = $2`,
+          [masterUserId, invoice.id],
+        );
+      expect(overrides).toEqual([
+        { action_type: 'UNLOCK_PRINT', status: 'EXECUTED' },
+      ]);
     });
 
     it('token intent EDIT tidak bisa dipakai untuk VOID (payload mismatch -> 412 lagi, bukan tembus)', async () => {
@@ -1577,7 +1583,7 @@ describe('SalesInvoicesService', () => {
         service.update(
           invoice.id,
           { termDays: 45, reason: 'test intent mismatch' },
-          masterUser,
+          operatorUser,
           undefined,
         ),
       );
@@ -1596,7 +1602,7 @@ describe('SalesInvoicesService', () => {
             reasonCode: 'SALAH_INPUT',
             reasonNote: 'coba tembus pakai token EDIT',
           },
-          masterUser,
+          operatorUser,
           editBody.authorizationRequestId,
           undefined,
         ),
@@ -1951,6 +1957,40 @@ describe('SalesInvoicesService', () => {
       ).rejects.toThrow('Catatan wajib diisi saat menandai faktur BERMASALAH.');
     });
 
+    it.each([
+      ['totalAmount', 'i.total_amount'],
+      ['salesChannel', 'i.sales_channel'],
+      ['postingStatus', 'i.posting_status'],
+      ['reviewStatus', 'i.review_status'],
+      ['customerId', 'c.name'],
+      ['salesOrderNumber', 'so.order_number'],
+    ])(
+      'findAll() sortBy=%s benar-benar mengurutkan, dua arah',
+      async (key, column) => {
+        await createSimpleInvoice();
+        await createSimpleInvoice();
+        for (const dir of ['asc', 'desc'] as const) {
+          const result = await service.findAll({
+            sortBy: key,
+            sortDir: dir,
+            page: 1,
+            limit: 50,
+          });
+          const expected: { invoice_number: string }[] = await dataSource.query(
+            `SELECT i.invoice_number FROM sales_invoices i
+               JOIN customers c ON c.id = i.customer_id
+               LEFT JOIN sales_orders so ON so.id = i.sales_order_id
+              WHERE i.id = ANY($1)
+              ORDER BY ${column} ${dir} NULLS LAST, i.invoice_number DESC`,
+            [result.data.map((r) => r.id)],
+          );
+          expect(result.data.map((r) => r.invoiceNumber)).toEqual(
+            expected.map((r) => r.invoice_number),
+          );
+        }
+      },
+    );
+
     it('?reviewStatus= dan ?date= pada findAll() menyaring faktur yang baru ditandai', async () => {
       const { invoice } = await createSimpleInvoice();
       await service.review(
@@ -2117,7 +2157,7 @@ describe('SalesInvoicesService', () => {
         await service.reviseInvoice(
           invoice.id,
           dto,
-          masterUser,
+          operatorUser,
           undefined,
           undefined,
         );
@@ -2136,7 +2176,7 @@ describe('SalesInvoicesService', () => {
       const revised = await service.reviseInvoice(
         invoice.id,
         dto,
-        masterUser,
+        operatorUser,
         authorizationRequestId,
         undefined,
       );
@@ -2255,7 +2295,7 @@ describe('SalesInvoicesService', () => {
         await service.reviseInvoice(
           invoice.id,
           dto,
-          masterUser,
+          operatorUser,
           undefined,
           undefined,
         );
@@ -2277,7 +2317,7 @@ describe('SalesInvoicesService', () => {
       const revised = await service.reviseInvoice(
         invoice.id,
         dto,
-        masterUser,
+        operatorUser,
         undefined,
         sellBelowCostAuthorizationRequestId,
       );
@@ -2469,8 +2509,8 @@ describe('SalesInvoicesService', () => {
       const revise = (
         invoiceId: string,
         dto: Parameters<SalesInvoicesService['reviseInvoice']>[1],
-      ) =>
-        service.reviseInvoice(invoiceId, dto, masterUser, undefined, undefined);
+        user: AuthenticatedUser = masterUser,
+      ) => service.reviseInvoice(invoiceId, dto, user, undefined, undefined);
 
       async function activeJournal(invoiceId: string) {
         const rows: { code_flag: string; d: string; c: string }[] =
@@ -2571,11 +2611,15 @@ describe('SalesInvoicesService', () => {
 
       it('harga di bawah harga pokok tetap diminta persetujuan (412)', async () => {
         const { dto, invoiceId } = await createDeliveredInvoice();
-        const attempt = revise(invoiceId, {
-          ...dto,
-          reason: 'uji',
-          lines: [{ ...dto.lines[0], unitPrice: 30000 }, dto.lines[1]],
-        });
+        const attempt = revise(
+          invoiceId,
+          {
+            ...dto,
+            reason: 'uji',
+            lines: [{ ...dto.lines[0], unitPrice: 30000 }, dto.lines[1]],
+          },
+          operatorUser,
+        );
         const err: unknown = await attempt.catch((e: unknown) => e);
         expect(err).toBeInstanceOf(HttpException);
         expect((err as HttpException).getStatus()).toBe(412);

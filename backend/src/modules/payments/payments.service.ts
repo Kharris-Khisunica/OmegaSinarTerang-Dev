@@ -14,7 +14,12 @@ import { ArAccountResolverService } from '../../core/receivables/ar-account-reso
 import { StepUpService } from '../../core/step-up/step-up.service';
 import { VoidEngineService } from '../../core/void/void.service';
 import { Role } from '../../common/enums/role.enum';
-import { buildPaginatedResult, PaginatedResult } from '../../common/pagination';
+import {
+  buildPaginatedResult,
+  PaginatedResult,
+  resolveSortColumn,
+  resolveSortDir,
+} from '../../common/pagination';
 import { ActionType } from '../authorization-requests/action-type.enum';
 import { AuthenticatedUser } from '../auth/types/jwt-payload.interface';
 import { Customer } from '../customers/entities/customer.entity';
@@ -63,6 +68,27 @@ interface OpenInvoiceRow {
   dueDate?: string;
   totalAmountCents: number;
 }
+
+// Batch multi-pihak (paket R9, KB1) — daftar nama digabung ", " selama masih
+// sedikit; di atas ambang, panjangnya tidak lagi masuk akal dibaca di kolom
+// riwayat, jadi diringkas jadi hitungan. Ambang 3 dipilih sama seperti pola
+// "3 baris atau ringkas" yang dipakai layar lain (bukan aturan CLAUDE.md).
+const PARTY_LABEL_JOIN_THRESHOLD = 3;
+
+// Kolom layar Penerimaan/Pengeluaran Kas -> SQL. Pihak diurutkan menurut teks
+// yang TAMPIL: nama dulu, lalu "N pelanggan" menurut jumlahnya.
+const SORT_COLUMN_SQL: Record<string, string[]> = {
+  batchNumber: ['pb.batch_number'],
+  paymentDate: ['pb.payment_date'],
+  partyNames: [
+    `CASE WHEN pty.party_count > ${PARTY_LABEL_JOIN_THRESHOLD} THEN pty.party_count ELSE 0 END`,
+    'pty.party_names',
+  ],
+  totalAmount: ['pb.total_amount'],
+  postingStatus: ['pb.posting_status'],
+  printStatus: ['pb.print_status'],
+  createdAt: ['pb.created_at'],
+};
 
 export interface ConfirmPaymentResult {
   paymentBatch: PaymentBatch;
@@ -541,7 +567,9 @@ export class PaymentsService {
 
       const paymentDate = parseDateOnly(dto.paymentDate);
       const batchNumber = await this.documentCounterService.getNextNumber(
-        'PAYMENT',
+        dto.invoiceType === PaymentInvoiceType.PURCHASE
+          ? 'PAYMENT_OUT'
+          : 'PAYMENT',
         paymentDate,
         manager,
       );
@@ -1181,6 +1209,12 @@ export class PaymentsService {
   ): Promise<PaginatedResult<PaymentListRow>> {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
+    const sortColumn = resolveSortColumn(
+      query.sortBy,
+      Object.keys(SORT_COLUMN_SQL),
+      'paymentDate',
+    );
+    const sortDir = query.sortBy ? resolveSortDir(query.sortDir) : 'DESC';
     const params: unknown[] = [];
     const whereClauses: string[] = [];
     if (query.invoiceType) {
@@ -1219,23 +1253,20 @@ export class PaymentsService {
       `SELECT pb.id, pb.batch_number, pb.payment_date::text AS payment_date, pb.total_amount,
               pb.posting_status, pb.print_status, pb.created_at,
               (SELECT p.invoice_type FROM payments p WHERE p.payment_batch_id = pb.id LIMIT 1) AS invoice_type,
-              (SELECT string_agg(DISTINCT COALESCE(cust.name, sup.name), ', ')
-               FROM payments p
-               LEFT JOIN sales_invoices si ON p.invoice_type = 'SALES' AND si.id = p.invoice_id
-               LEFT JOIN customers cust ON cust.id = si.customer_id
-               LEFT JOIN purchase_invoices pi ON p.invoice_type = 'PURCHASE' AND pi.id = p.invoice_id
-               LEFT JOIN suppliers sup ON sup.id = pi.supplier_id
-               WHERE p.payment_batch_id = pb.id) AS party_names,
-              (SELECT COUNT(DISTINCT COALESCE(cust.id, sup.id))
-               FROM payments p
-               LEFT JOIN sales_invoices si ON p.invoice_type = 'SALES' AND si.id = p.invoice_id
-               LEFT JOIN customers cust ON cust.id = si.customer_id
-               LEFT JOIN purchase_invoices pi ON p.invoice_type = 'PURCHASE' AND pi.id = p.invoice_id
-               LEFT JOIN suppliers sup ON sup.id = pi.supplier_id
-               WHERE p.payment_batch_id = pb.id)::int AS party_count
+              pty.party_names, pty.party_count
        FROM payment_batches pb
+       CROSS JOIN LATERAL (
+         SELECT string_agg(DISTINCT COALESCE(cust.name, sup.name), ', ') AS party_names,
+                COUNT(DISTINCT COALESCE(cust.id, sup.id))::int AS party_count
+           FROM payments p
+           LEFT JOIN sales_invoices si ON p.invoice_type = 'SALES' AND si.id = p.invoice_id
+           LEFT JOIN customers cust ON cust.id = si.customer_id
+           LEFT JOIN purchase_invoices pi ON p.invoice_type = 'PURCHASE' AND pi.id = p.invoice_id
+           LEFT JOIN suppliers sup ON sup.id = pi.supplier_id
+          WHERE p.payment_batch_id = pb.id
+       ) pty
        ${whereSql}
-       ORDER BY pb.payment_date DESC, pb.batch_number DESC
+       ORDER BY ${SORT_COLUMN_SQL[sortColumn].map((sql) => `${sql} ${sortDir} NULLS LAST`).join(', ')}, pb.batch_number DESC
        LIMIT $${params.length - 1} OFFSET $${params.length}`,
       params,
     );
@@ -1399,12 +1430,6 @@ export class PaymentsService {
     return this.findOne(id);
   }
 }
-
-// Batch multi-pihak (paket R9, KB1) — daftar nama digabung ", " selama masih
-// sedikit; di atas ambang, panjangnya tidak lagi masuk akal dibaca di kolom
-// riwayat, jadi diringkas jadi hitungan. Ambang 3 dipilih sama seperti pola
-// "3 baris atau ringkas" yang dipakai layar lain (bukan aturan CLAUDE.md).
-const PARTY_LABEL_JOIN_THRESHOLD = 3;
 
 function buildPartyLabel(
   partyNames: string | null,

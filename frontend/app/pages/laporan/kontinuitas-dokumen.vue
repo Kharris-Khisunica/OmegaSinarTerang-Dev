@@ -14,7 +14,7 @@ import type { Column } from '~/types/data-table'
 // tetap jalan client-side dari DataTable sendiri.
 definePageMeta({ title: 'Laporan Kontinuitas Nomor Dokumen' })
 
-type ContinuityStatus = 'POSTED' | 'VOIDED' | 'MISSING'
+type ContinuityStatus = 'POSTED' | 'VOIDED' | 'MISSING' | 'RENUMBERED'
 
 interface ContinuityRow extends Record<string, unknown> {
   seq: number
@@ -55,28 +55,32 @@ const DOC_TYPE_OPTIONS = [
   { label: 'Retur Penjualan (RJ)', value: 'SALES_RETURN' },
   { label: 'Kompensasi Hutang-Piutang (KP)', value: 'COMPENSATION' },
   { label: 'Retur Pembelian (RB)', value: 'PURCHASE_RETURN' },
-  { label: 'Pembayaran (PAY)', value: 'PAYMENT' },
+  { label: 'Penerimaan Kas (PAY)', value: 'PAYMENT' },
+  { label: 'Pengeluaran Kas (PH)', value: 'PAYMENT_OUT' },
   { label: 'Jurnal (JE)', value: 'JOURNAL_ENTRY' }
 ]
 
 const STATUS_LABEL: Record<ContinuityStatus, string> = {
   POSTED: 'Terposting',
   VOIDED: 'Dibatalkan',
-  MISSING: 'HILANG'
+  MISSING: 'HILANG',
+  RENUMBERED: 'Ganti Nomor'
 }
 const STATUS_ICON: Record<ContinuityStatus, string> = {
   POSTED: 'i-lucide-file-check-2',
   VOIDED: 'i-lucide-ban',
-  MISSING: 'i-lucide-alert-triangle'
+  MISSING: 'i-lucide-alert-triangle',
+  RENUMBERED: 'i-lucide-arrow-right-left'
 }
 // MISSING = merah (DoD "baris hilang berwarna merah") — warna paling kuat
 // karena secara desain TIDAK BOLEH pernah terjadi (CLAUDE.md §2.4). VOIDED
 // dapat warna berbeda (amber) supaya jelas beda kelas dari MISSING: VOID itu
 // wajar/terduga, lubang tidak.
-const STATUS_COLOR: Record<ContinuityStatus, 'success' | 'warning' | 'error'> = {
+const STATUS_COLOR: Record<ContinuityStatus, 'success' | 'warning' | 'error' | 'neutral'> = {
   POSTED: 'success',
   VOIDED: 'warning',
-  MISSING: 'error'
+  MISSING: 'error',
+  RENUMBERED: 'neutral'
 }
 
 const api = useApi()

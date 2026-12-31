@@ -13,6 +13,9 @@ const props = defineProps<{
   initialOpen?: 'entri'
 }>()
 
+const { user } = useAuth()
+const isMaster = computed(() => user.value?.role === 'MASTER')
+
 interface MutationRow extends Record<string, unknown> {
   id: string
   mutationNumber: string
@@ -1033,8 +1036,10 @@ watch(() => route.query.rusak, (v) => {
           color="warning"
           variant="subtle"
           icon="i-lucide-shield-alert"
-          title="Butuh persetujuan Supervisor"
-          description="Mutasi dari Barang Rusak ke Toko membuat barang bisa dijual lagi — wajib disetujui Supervisor/Master sebelum diproses. Isi baris produk lalu Simpan; persetujuan akan diminta otomatis."
+          :title="isMaster ? 'Barang akan bisa dijual lagi' : 'Butuh persetujuan Supervisor'"
+          :description="isMaster
+            ? 'Mutasi dari Barang Rusak ke Toko langsung diproses saat disimpan, dan tercatat sebagai override Master.'
+            : 'Mutasi dari Barang Rusak ke Toko membuat barang bisa dijual lagi — wajib disetujui Supervisor/Master sebelum diproses. Isi baris produk lalu Simpan; persetujuan akan diminta otomatis.'"
         />
         <UAlert
           v-else-if="direction === 'INVALID'"

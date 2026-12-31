@@ -187,10 +187,15 @@ function clearFilter(key: string) {
 function toggleSort(key: string) {
   if (!props.sortable) return
   if (sort.value?.key === key) {
-    sort.value = sort.value.dir === 'asc' ? { key, dir: 'desc' } : null
+    if (sort.value.dir === 'asc') sort.value = { key, dir: 'desc' }
+    // Klik ketiga kembali ke urutan asli hanya untuk tabel tanpa defaultSort
+    // (grid baris). Daftar utama cukup naik <-> turun; tanpa sort, backend
+    // memakai urutannya sendiri dan panahnya hilang.
+    else sort.value = props.defaultSort ? { key, dir: 'asc' } : null
   } else {
     sort.value = { key, dir: 'asc' }
   }
+  page.value = 1
   load()
 }
 

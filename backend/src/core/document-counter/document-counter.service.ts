@@ -10,6 +10,7 @@ export type DocumentType =
   | 'SALES_RETURN'
   | 'PURCHASE_RETURN'
   | 'PAYMENT'
+  | 'PAYMENT_OUT'
   | 'JOURNAL_ENTRY'
   | 'OPERATIONAL_EXPENSE'
   | 'CASH_TRANSFER'
@@ -29,7 +30,11 @@ export const DOCUMENT_PREFIXES: Record<DocumentType, string> = {
   DELIVERY_ORDER: 'SJ',
   SALES_RETURN: 'RJ',
   PURCHASE_RETURN: 'RB',
+  // PAY = Penerimaan Kas, PH = Pembayaran Hutang (layar Pengeluaran Kas).
+  // Deret nomornya dipisah 31 Des 2026; sourceType jurnal keduanya tetap
+  // 'PAYMENT' karena tabelnya sama (payment_batches).
   PAYMENT: 'PAY',
+  PAYMENT_OUT: 'PH',
   JOURNAL_ENTRY: 'JE',
   // KK = Kas Keluar (Hari 17, docs/PERTANYAAN_KLIEN_BIAYA_OPERASIONAL.md §8)
   // — usul dokumen klien, tidak ikut kunci cetak & Laporan Kontinuitas.

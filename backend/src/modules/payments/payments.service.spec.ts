@@ -1011,7 +1011,7 @@ describe('PaymentsService', () => {
             },
           ],
         },
-        masterUser,
+        operatorUser,
       );
       throw new Error('Seharusnya melempar 412 sebelum approval.');
     } catch (err) {
@@ -1037,10 +1037,11 @@ describe('PaymentsService', () => {
           },
         ],
       },
-      masterUser,
+      operatorUser,
       authorizationRequestId,
     );
     createdPaymentBatchIds.push(result.paymentBatch.id);
+    expect(result.paymentBatch.batchNumber).toMatch(/^PH\//);
 
     const payableAccountId = await new AccountResolverService(
       dataSource,
@@ -1391,7 +1392,7 @@ describe('PaymentsService', () => {
     };
 
     const body = await expect412(
-      service.confirm(entry([invA.id, invB.id]), masterUser),
+      service.confirm(entry([invA.id, invB.id]), operatorUser),
     );
     const requestId = body.authorizationRequestId;
     await authorizationRequestsService.approve(requestId, supervisorUser);
@@ -1402,12 +1403,12 @@ describe('PaymentsService', () => {
       totalAmount: amount,
     });
     await expect412(
-      service.confirm(entry([invA.id, invC.id]), masterUser, requestId),
+      service.confirm(entry([invA.id, invC.id]), operatorUser, requestId),
     );
 
     const result = await service.confirm(
       entry([invA.id, invB.id]),
-      masterUser,
+      operatorUser,
       requestId,
     );
     createdPaymentBatchIds.push(result.paymentBatch.id);
@@ -1419,7 +1420,7 @@ describe('PaymentsService', () => {
       service.reviseBatch(
         result.paymentBatch.id,
         revised,
-        masterUser,
+        operatorUser,
         undefined,
       ),
     );
@@ -1430,11 +1431,45 @@ describe('PaymentsService', () => {
     const after = await service.reviseBatch(
       result.paymentBatch.id,
       revised,
-      masterUser,
+      operatorUser,
       undefined,
       reviseBody.authorizationRequestId,
     );
     expect(after.payments).toHaveLength(1);
+  });
+
+  it('CASH_OUTFLOW oleh MASTER -> langsung tersimpan, tercatat sebagai override berisi faktur + akun + nominal', async () => {
+    const supplierId = await createTestSupplier();
+    const amount = cashOutflowThreshold + 1_000;
+    const invoice = await createTestPurchaseInvoice({
+      supplierId,
+      totalAmount: amount,
+    });
+    const result = await service.confirm(
+      {
+        invoiceType: PaymentInvoiceType.PURCHASE,
+        paymentDate: daysAgoIso(0),
+        lines: [
+          {
+            invoiceId: invoice.id,
+            methods: [{ cashAccountId: outflowApprovalAccountId, amount }],
+          },
+        ],
+      },
+      masterUser,
+    );
+    createdPaymentBatchIds.push(result.paymentBatch.id);
+    const rows: { status: string; payload: { lines: unknown[] } }[] =
+      await dataSource.query(
+        `SELECT status, payload FROM authorization_requests
+          WHERE requester_id = $1 AND approver_id = $1 AND payload::text LIKE $2`,
+        [masterUserId, `%${invoice.id}%`],
+      );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].status).toBe('EXECUTED');
+    expect(rows[0].payload.lines).toEqual([
+      { invoiceId: invoice.id, accountId: outflowApprovalAccountId, amount },
+    ]);
   });
 
   it('findOpenInvoicesList: search menyaring nomor faktur, limit membatasi jumlah baris', async () => {
@@ -1545,7 +1580,72 @@ describe('PaymentsService', () => {
     expect(detail.lines[0].methods[0].amount).toBe(1_500_000);
   });
 
-  it('kunci cetak: cetak lalu VOID tanpa batal cetak -> 412; batal cetak + VOID -> sukses', async () => {
+  it.each([
+    'batchNumber',
+    'paymentDate',
+    'totalAmount',
+    'postingStatus',
+    'printStatus',
+    'createdAt',
+    'partyNames',
+  ])('findAll() sortBy=%s benar-benar mengurutkan, dua arah', async (key) => {
+    const customerId = await createTestCustomer();
+    const salesmanId = await createTestSalesman();
+    for (const [amount, daysAgo] of [
+      [300_000, 0],
+      [100_000, 1],
+      [200_000, 0],
+    ]) {
+      const invoice = await createTestSalesInvoice({
+        customerId,
+        salesmanId,
+        totalAmount: amount,
+      });
+      const { paymentBatch } = await service.confirm(
+        {
+          invoiceType: PaymentInvoiceType.SALES,
+          paymentDate: daysAgoIso(daysAgo),
+          lines: [
+            { invoiceId: invoice.id, methods: [{ cashAccountId, amount }] },
+          ],
+        },
+        masterUser,
+      );
+      createdPaymentBatchIds.push(paymentBatch.id);
+      expect(paymentBatch.batchNumber).toMatch(/^PAY\//);
+    }
+    const idsFor = async (sortDir: 'asc' | 'desc') =>
+      (
+        await service.findAll({
+          invoiceType: PaymentInvoiceType.SALES,
+          sortBy: key,
+          sortDir,
+          limit: 100,
+        })
+      ).data;
+    const column = {
+      batchNumber: 'pb.batch_number',
+      paymentDate: 'pb.payment_date',
+      totalAmount: 'pb.total_amount',
+      postingStatus: 'pb.posting_status',
+      printStatus: 'pb.print_status',
+      createdAt: 'pb.created_at',
+    }[key];
+    for (const dir of ['asc', 'desc'] as const) {
+      const rows = await idsFor(dir);
+      expect(rows.length).toBeGreaterThanOrEqual(3);
+      if (!column) continue; // partyNames: urutan collation DB, cukup jalan
+      const expected: { id: string }[] = await dataSource.query(
+        `SELECT pb.id FROM payment_batches pb
+          WHERE pb.id = ANY($1)
+          ORDER BY ${column} ${dir}, pb.batch_number DESC`,
+        [rows.map((r) => r.id)],
+      );
+      expect(rows.map((r) => r.id)).toEqual(expected.map((r) => r.id));
+    }
+  });
+
+  it('kunci cetak: VOID batch yang sudah dicetak oleh MASTER -> langsung sukses, cetakan dibatalkan', async () => {
     const customerId = await createTestCustomer();
     const salesmanId = await createTestSalesman();
     const invoice = await createTestSalesInvoice({
@@ -1571,37 +1671,15 @@ describe('PaymentsService', () => {
     const printed = await service.registerPrint(confirmResult.paymentBatch.id);
     expect(printed.paymentBatch.printStatus).toBe('PRINTED');
 
-    let stepUpBody: StepUpRequiredBody | undefined;
-    try {
-      await service.voidBatch(
-        confirmResult.paymentBatch.id,
-        { reasonCode: 'SALAH_INPUT', reasonNote: 'Uji kunci cetak' },
-        masterUser,
-        undefined,
-        undefined,
-      );
-      throw new Error('Seharusnya melempar 412 (batal cetak dulu).');
-    } catch (err) {
-      expect(err).toBeInstanceOf(HttpException);
-      const httpErr = err as HttpException;
-      expect(httpErr.getStatus()).toBe(412);
-      stepUpBody = httpErr.getResponse() as StepUpRequiredBody;
-    }
-    const unlockAuthorizationRequestId = stepUpBody.authorizationRequestId;
-
-    await authorizationRequestsService.approve(
-      unlockAuthorizationRequestId,
-      supervisorUser,
-    );
-
     const voidResult = await service.voidBatch(
       confirmResult.paymentBatch.id,
       { reasonCode: 'SALAH_INPUT', reasonNote: 'Uji kunci cetak' },
       masterUser,
-      unlockAuthorizationRequestId,
+      undefined,
       undefined,
     );
     expect(voidResult.paymentBatch.postingStatus).toBe('VOIDED');
+    expect(voidResult.paymentBatch.printStatus).toBe('PRINT_CANCELLED');
   });
 
   describe('reviseBatch (revisi-di-tempat)', () => {

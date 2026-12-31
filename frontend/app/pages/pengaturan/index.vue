@@ -77,7 +77,7 @@ const SETTING_META: Record<string, SettingMeta> = {
   // need_fixing.md #22 — dulu dimuat (extraKeys) tapi tidak pernah dirender.
   cash_outflow_approval_threshold: {
     label: 'Ambang Persetujuan Pengeluaran Kas',
-    description: 'Pengeluaran dari akun kas yang ditandai "butuh persetujuan" (mis. Kas Besar, bank) DI ATAS nominal ini wajib disetujui Supervisor/Master. Rp0 berarti setiap pengeluaran dari akun tersebut butuh persetujuan.',
+    description: 'Pengeluaran dari akun kas yang ditandai "butuh persetujuan" (mis. Kas Besar, bank) DI ATAS nominal ini wajib disetujui Supervisor/Master. Rp0 berarti setiap pengeluaran dari akun tersebut butuh persetujuan. Akun Master langsung jalan dan tercatat sebagai override.',
     type: 'currency'
   },
   // 12 Des 2026 — retur tanpa faktur SEMENTARA (barang sebelum saldo awal).
