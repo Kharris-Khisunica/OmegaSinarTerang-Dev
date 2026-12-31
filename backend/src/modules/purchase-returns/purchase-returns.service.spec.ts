@@ -6,6 +6,7 @@ import { DocumentCounterService } from '../../core/document-counter/document-cou
 import { JournalPosterService } from '../../core/journal-poster/journal-poster.service';
 import { PeriodLockValidatorService } from '../../core/period-lock/period-lock-validator.service';
 import { PrintLockService } from '../../core/print-lock/print-lock.service';
+import { ArAccountResolverService } from '../../core/receivables/ar-account-resolver.service';
 import { StockRecorderService } from '../../core/stock-recorder/stock-recorder.service';
 import { StepUpService } from '../../core/step-up/step-up.service';
 import { DocumentReviseService } from '../../core/document-revise/document-revise.service';
@@ -24,6 +25,9 @@ import {
 import { JournalEntryLine } from '../journal-entries/entities/journal-entry-line.entity';
 import { JournalEntry } from '../journal-entries/entities/journal-entry.entity';
 import { ProductUnitConversion } from '../products/entities/product-unit-conversion.entity';
+import { assertInvoiceNotOffset } from '../compensations/invoice-offset-guard';
+import { PaymentInvoiceType } from '../payments/entities/payment.entity';
+import { PaymentsService } from '../payments/payments.service';
 import { Product } from '../products/entities/product.entity';
 import { ProductsService } from '../products/products.service';
 import { StockCostConsumption } from '../stock/entities/stock-cost-consumption.entity';
@@ -61,6 +65,7 @@ describe('PurchaseReturnsService', () => {
   let productsService: ProductsService;
   let stockRecorderService: StockRecorderService;
   let service: PurchaseReturnsService;
+  let paymentsService: PaymentsService;
 
   let masterUserId: string;
   let brandId: string;
@@ -74,6 +79,7 @@ describe('PurchaseReturnsService', () => {
   const createdProductIds: string[] = [];
   const createdSupplierIds: string[] = [];
   const createdReturnIds: string[] = [];
+  const createdInvoiceIds: string[] = [];
   const createdAccountIds: string[] = [];
 
   const masterUser: AuthenticatedUser = {
@@ -154,6 +160,17 @@ describe('PurchaseReturnsService', () => {
       voidEngineService,
       stepUpService,
       documentReviseService,
+      (paymentsService = new PaymentsService(
+        dataSource,
+        accountResolverService,
+        documentCounterService,
+        journalPosterService,
+        new ArAccountResolverService(dataSource),
+        stepUpService,
+        voidEngineService,
+        printLockService,
+        documentReviseService,
+      )),
     );
 
     const suffix = Date.now();
@@ -254,6 +271,12 @@ describe('PurchaseReturnsService', () => {
       await dataSource.query(
         `DELETE FROM purchase_returns WHERE id = ANY($1)`,
         [createdReturnIds],
+      );
+    }
+    if (createdInvoiceIds.length > 0) {
+      await dataSource.query(
+        `DELETE FROM purchase_invoices WHERE id = ANY($1)`,
+        [createdInvoiceIds],
       );
     }
     if (createdProductIds.length > 0) {
@@ -362,6 +385,35 @@ describe('PurchaseReturnsService', () => {
     });
   }
 
+  /** Faktur pembelian (header saja) yang tagihannya bisa dipotong retur. */
+  async function createTestInvoice(
+    supplierId: string,
+    totalAmount = 100_000_000,
+  ): Promise<string> {
+    const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const today = isoTodayMinus(0);
+    const rows: { id: string }[] = await dataSource.query(
+      `INSERT INTO purchase_invoices
+         (invoice_number, supplier_id, receipt_date, supplier_invoice_date,
+          due_date, term_days, subtotal, total_amount, created_by)
+       VALUES ($1, $2, $3, $3, $3, 0, $4, $4, $5) RETURNING id`,
+      [`B1/TPR-${suffix}`, supplierId, today, totalAmount, masterUserId],
+    );
+    createdInvoiceIds.push(rows[0].id);
+    return rows[0].id;
+  }
+
+  async function outstandingOf(
+    supplierId: string,
+    invoiceId: string,
+  ): Promise<number | undefined> {
+    const open = await paymentsService.findOpenInvoicesList({
+      invoiceType: PaymentInvoiceType.PURCHASE,
+      partyId: supplierId,
+    });
+    return open.invoices.find((i) => i.invoiceId === invoiceId)?.outstanding;
+  }
+
   function isoTodayMinus(days: number): string {
     const d = new Date();
     d.setUTCDate(d.getUTCDate() - days);
@@ -381,6 +433,7 @@ describe('PurchaseReturnsService', () => {
       returnDate: isoTodayMinus(0),
       unitMode: PurchaseReturnUnitMode.BESAR,
       settlementType: PurchaseReturnSettlementType.REDUCE_INVOICE,
+      appliedInvoiceId: await createTestInvoice(supplierId),
       lines: [{ productId, qtyInput: 2, agreedUnitPrice: 90000 }], // 2 x 90.000 = 180.000
     };
 
@@ -437,6 +490,7 @@ describe('PurchaseReturnsService', () => {
       returnDate: isoTodayMinus(0),
       unitMode: PurchaseReturnUnitMode.BESAR,
       settlementType: PurchaseReturnSettlementType.REDUCE_INVOICE,
+      appliedInvoiceId: await createTestInvoice(supplierId),
       lines: [{ productId, qtyInput: 1, agreedUnitPrice: 95000 }], // 95.000 < 120.000
     };
 
@@ -475,6 +529,7 @@ describe('PurchaseReturnsService', () => {
       returnDate: isoTodayMinus(0),
       unitMode: PurchaseReturnUnitMode.BESAR,
       settlementType: PurchaseReturnSettlementType.REDUCE_INVOICE,
+      appliedInvoiceId: await createTestInvoice(supplierId),
       lines: [{ productId, qtyInput: 1, agreedUnitPrice: 96000 }],
     };
 
@@ -534,6 +589,7 @@ describe('PurchaseReturnsService', () => {
       returnDate: isoTodayMinus(0),
       unitMode: PurchaseReturnUnitMode.KECIL,
       settlementType: PurchaseReturnSettlementType.REDUCE_INVOICE,
+      appliedInvoiceId: await createTestInvoice(supplierId),
       lines: [{ productId, qtyInput: 20, agreedUnitPrice: 5000 }], // minta 20, cuma ada 5
     };
 
@@ -560,6 +616,7 @@ describe('PurchaseReturnsService', () => {
       returnDate: isoTodayMinus(0),
       unitMode: PurchaseReturnUnitMode.KECIL,
       settlementType: PurchaseReturnSettlementType.REDUCE_INVOICE,
+      appliedInvoiceId: await createTestInvoice(supplierId),
       lines: [{ productId, qtyInput: 7, agreedUnitPrice: 5000 }], // < 10, harus dari lot tertua saja
     };
 
@@ -616,6 +673,7 @@ describe('PurchaseReturnsService', () => {
       returnDate: isoTodayMinus(0),
       unitMode: PurchaseReturnUnitMode.BESAR,
       settlementType: PurchaseReturnSettlementType.REDUCE_INVOICE,
+      appliedInvoiceId: await createTestInvoice(supplierId),
       lines: [{ productId, qtyInput: 1, agreedUnitPrice: 90000 }],
     };
 
@@ -636,6 +694,7 @@ describe('PurchaseReturnsService', () => {
       returnDate: isoTodayMinus(0),
       unitMode: PurchaseReturnUnitMode.BESAR,
       settlementType: PurchaseReturnSettlementType.REDUCE_INVOICE,
+      appliedInvoiceId: await createTestInvoice(supplierId),
       lines: [{ productId, qtyInput: 1, agreedUnitPrice: 90000 }],
     };
 
@@ -654,6 +713,7 @@ describe('PurchaseReturnsService', () => {
       returnDate: isoTodayMinus(0),
       unitMode: PurchaseReturnUnitMode.KECIL,
       settlementType: PurchaseReturnSettlementType.REDUCE_INVOICE,
+      appliedInvoiceId: await createTestInvoice(supplierId),
       lines: [{ productId, qtyInput: 9, agreedUnitPrice: 4500 }],
     };
 
@@ -674,6 +734,7 @@ describe('PurchaseReturnsService', () => {
       returnDate: isoTodayMinus(0),
       unitMode: PurchaseReturnUnitMode.KECIL,
       settlementType: PurchaseReturnSettlementType.REDUCE_INVOICE,
+      appliedInvoiceId: await createTestInvoice(supplierId),
       // agreedUnitPrice yang dikirim diabaikan kalau agreedAmount diisi.
       lines: [
         {
@@ -741,6 +802,7 @@ describe('PurchaseReturnsService', () => {
           returnDate: isoTodayMinus(0),
           unitMode: PurchaseReturnUnitMode.KECIL,
           settlementType: PurchaseReturnSettlementType.REDUCE_INVOICE,
+          appliedInvoiceId: await createTestInvoice(supplierId),
           lines: [{ productId, qtyInput: 4, agreedUnitPrice: 6000 }],
         },
         masterUser,
@@ -774,6 +836,7 @@ describe('PurchaseReturnsService', () => {
           returnDate: isoTodayMinus(0),
           unitMode: PurchaseReturnUnitMode.KECIL,
           settlementType: PurchaseReturnSettlementType.REDUCE_INVOICE,
+          appliedInvoiceId: await createTestInvoice(supplierId),
           lines: [{ productId, qtyInput: 4, agreedUnitPrice: 5000 }],
         },
         masterUser,
@@ -787,6 +850,7 @@ describe('PurchaseReturnsService', () => {
           returnDate: isoTodayMinus(0),
           unitMode: PurchaseReturnUnitMode.KECIL,
           settlementType: PurchaseReturnSettlementType.REDUCE_INVOICE,
+          appliedInvoiceId: await createTestInvoice(supplierId),
           lines: [{ productId, qtyInput: 7, agreedUnitPrice: 5500 }],
         },
         masterUser,
@@ -811,6 +875,7 @@ describe('PurchaseReturnsService', () => {
           returnDate: isoTodayMinus(0),
           unitMode: PurchaseReturnUnitMode.KECIL,
           settlementType: PurchaseReturnSettlementType.REDUCE_INVOICE,
+          appliedInvoiceId: await createTestInvoice(supplierId),
           lines: [{ productId, qtyInput: 1, agreedUnitPrice: 5000 }],
         },
         masterUser,
@@ -824,12 +889,110 @@ describe('PurchaseReturnsService', () => {
             returnDate: isoTodayMinus(0),
             unitMode: PurchaseReturnUnitMode.KECIL,
             settlementType: PurchaseReturnSettlementType.REDUCE_INVOICE,
+            appliedInvoiceId: await createTestInvoice(supplierId),
             lines: [{ productId, qtyInput: 1, agreedUnitPrice: 5000 }],
           },
           masterUser,
           undefined,
         ),
       ).rejects.toThrow(/tidak bisa diganti/i);
+    });
+  });
+
+  describe('dipotongkan ke faktur (31 Des 2026)', () => {
+    async function setup(invoiceTotal: number) {
+      const supplierId = await createTestSupplier();
+      const productId = await createTestProduct('Produk Potong Faktur', []);
+      await seedBadStockLot(productId, supplierId, 10, 5000);
+      const invoiceId = await createTestInvoice(supplierId, invoiceTotal);
+      const dto = (
+        qtyInput: number,
+        overrides: Partial<CreatePurchaseReturnDto> = {},
+      ): CreatePurchaseReturnDto => ({
+        supplierId,
+        returnDate: isoTodayMinus(0),
+        unitMode: PurchaseReturnUnitMode.KECIL,
+        settlementType: PurchaseReturnSettlementType.REDUCE_INVOICE,
+        appliedInvoiceId: invoiceId,
+        lines: [{ productId, qtyInput, agreedUnitPrice: 5000 }],
+        ...overrides,
+      });
+      return { supplierId, invoiceId, dto };
+    }
+
+    it('sisa faktur turun sebesar nilai retur, ikut revisi, dan pulih setelah VOID', async () => {
+      const { supplierId, invoiceId, dto } = await setup(50_000);
+      const created = await service.create(dto(4), masterUser);
+      const returnId = created.purchaseReturn.id;
+      createdReturnIds.push(returnId);
+      expect(await outstandingOf(supplierId, invoiceId)).toBe(30_000);
+      expect((await service.findOne(returnId)).appliedInvoiceNumber).toMatch(
+        /^B1\/TPR-/,
+      );
+
+      // 45.000 > sisa 30.000, tapi potongan lama retur ini dihitung kembali.
+      await service.reviseReturn(returnId, dto(9), masterUser, undefined);
+      expect(await outstandingOf(supplierId, invoiceId)).toBe(5_000);
+
+      // Pindah faktur saat revisi: potongan ikut pindah.
+      const otherInvoiceId = await createTestInvoice(supplierId, 60_000);
+      await service.reviseReturn(
+        returnId,
+        dto(9, { appliedInvoiceId: otherInvoiceId }),
+        masterUser,
+        undefined,
+      );
+      expect(await outstandingOf(supplierId, invoiceId)).toBe(50_000);
+      expect(await outstandingOf(supplierId, otherInvoiceId)).toBe(15_000);
+
+      await service.voidReturn(
+        returnId,
+        { reasonCode: 'SALAH_INPUT', reasonNote: 'uji' },
+        masterUser,
+        undefined,
+      );
+      expect(await outstandingOf(supplierId, otherInvoiceId)).toBe(60_000);
+    });
+
+    it('nilai retur melebihi sisa tagihan faktur -> 400', async () => {
+      const { dto } = await setup(10_000);
+      await expect(service.create(dto(4), masterUser)).rejects.toThrow(
+        /melebihi sisa tagihan/,
+      );
+    });
+
+    it('tanpa faktur, faktur supplier lain, atau faktur pada retur Tunai -> 400', async () => {
+      const { dto } = await setup(50_000);
+      await expect(
+        service.create(dto(1, { appliedInvoiceId: undefined }), masterUser),
+      ).rejects.toThrow(/Pilih faktur pembelian/);
+      const foreignInvoiceId = await createTestInvoice(
+        await createTestSupplier(),
+      );
+      await expect(
+        service.create(
+          dto(1, { appliedInvoiceId: foreignInvoiceId }),
+          masterUser,
+        ),
+      ).rejects.toThrow(/supplier yang sama/);
+      await expect(
+        service.create(
+          dto(1, {
+            settlementType: PurchaseReturnSettlementType.CASH,
+            cashAccountId,
+          }),
+          masterUser,
+        ),
+      ).rejects.toThrow(/wajib kosong/);
+    });
+
+    it('faktur yang sudah dipotong retur tidak bisa di-VOID/direvisi', async () => {
+      const { invoiceId, dto } = await setup(50_000);
+      const created = await service.create(dto(1), masterUser);
+      createdReturnIds.push(created.purchaseReturn.id);
+      await expect(
+        assertInvoiceNotOffset('PURCHASE', invoiceId, dataSource.manager),
+      ).rejects.toThrow(/dipotong Retur Pembelian/);
     });
   });
 });

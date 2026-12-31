@@ -132,7 +132,7 @@ async function loadOpenInvoices(side: Side, partyId: string | undefined) {
   loading.value = true
   try {
     const res = await api.get<{ invoices: OpenInvoiceApiRow[] }>('/payments/open-invoices', {
-      invoiceType: side, partyId, limit: 200
+      invoiceType: side, partyId
     })
     target.value = res.invoices.map(inv => ({ ...inv, checked: false, amount: undefined }))
   } catch (err) {

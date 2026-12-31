@@ -23,6 +23,8 @@ import {
 } from '../../common/pagination';
 import { AuthenticatedUser } from '../auth/types/jwt-payload.interface';
 import { JournalEntry } from '../journal-entries/entities/journal-entry.entity';
+import { PaymentInvoiceType } from '../payments/entities/payment.entity';
+import { PaymentsService } from '../payments/payments.service';
 import { Product } from '../products/entities/product.entity';
 import { Supplier } from '../suppliers/entities/supplier.entity';
 import { StockMovementType } from '../stock/entities/stock-movement.entity';
@@ -51,6 +53,11 @@ export interface CreatePurchaseReturnResult {
   lines: PurchaseReturnLine[];
   journalEntry: JournalEntry;
 }
+
+export type PurchaseReturnDetail = PurchaseReturn & {
+  /** Faktur yang sisa tagihannya dipotong (REDUCE_INVOICE). */
+  appliedInvoiceNumber: string | null;
+};
 
 export interface BadStockLotRow {
   productId: string;
@@ -107,6 +114,7 @@ export class PurchaseReturnsService {
     private readonly voidEngineService: VoidEngineService,
     private readonly stepUpService: StepUpService,
     private readonly documentReviseService: DocumentReviseService,
+    private readonly paymentsService: PaymentsService,
   ) {}
 
   async create(
@@ -141,6 +149,7 @@ export class PurchaseReturnsService {
           manager,
         );
       }
+      await this.assertAppliedInvoice(dto, manager);
 
       const returnNumber = await this.documentCounterService.getNextNumber(
         'PURCHASE_RETURN',
@@ -157,6 +166,7 @@ export class PurchaseReturnsService {
           unitMode: dto.unitMode,
           settlementType: dto.settlementType,
           cashAccountId: dto.cashAccountId ?? null,
+          appliedInvoiceId: dto.appliedInvoiceId ?? null,
           subtotalAgreedAmount: '0.00',
           totalCostBasis: '0.00',
           differenceAmount: '0.00',
@@ -291,6 +301,15 @@ export class PurchaseReturnsService {
       savedLines.push(line);
     }
 
+    if (dto.appliedInvoiceId) {
+      await this.assertWithinAppliedOutstanding(
+        purchaseReturnId,
+        dto.appliedInvoiceId,
+        totalAgreedCents,
+        manager,
+      );
+    }
+
     const diffCents = totalAgreedCents - totalCostBasisCents;
 
     await manager.update(PurchaseReturn, purchaseReturnId, {
@@ -380,7 +399,7 @@ export class PurchaseReturnsService {
     return buildPaginatedResult(data, total, page, limit);
   }
 
-  async findOne(id: string): Promise<PurchaseReturn> {
+  async findOne(id: string): Promise<PurchaseReturnDetail> {
     const purchaseReturn = await this.purchaseReturnsRepository.findOne({
       where: { id },
       relations: { lines: true },
@@ -388,7 +407,14 @@ export class PurchaseReturnsService {
     if (!purchaseReturn) {
       throw new BadRequestException('Retur pembelian tidak ditemukan.');
     }
-    return purchaseReturn;
+    return Object.assign(purchaseReturn, {
+      appliedInvoiceNumber: purchaseReturn.appliedInvoiceId
+        ? await this.readInvoiceNumber(
+            purchaseReturn.appliedInvoiceId,
+            this.dataSource.manager,
+          )
+        : null,
+    });
   }
 
   /**
@@ -530,6 +556,7 @@ export class PurchaseReturnsService {
           manager,
         );
       }
+      await this.assertAppliedInvoice(dto, manager);
       const newReturnDate = parseDateOnly(dto.returnDate);
 
       await this.documentReviseService.revise({
@@ -545,6 +572,7 @@ export class PurchaseReturnsService {
             unitMode: dto.unitMode,
             settlementType: dto.settlementType,
             cashAccountId: dto.cashAccountId ?? null,
+            appliedInvoiceId: dto.appliedInvoiceId ?? null,
             notes: dto.notes ?? null,
           });
           await m.delete(PurchaseReturnLine, { purchaseReturnId: id });
@@ -648,6 +676,87 @@ export class PurchaseReturnsService {
         'cashAccountId wajib kosong untuk settlementType REDUCE_INVOICE.',
       );
     }
+    if (isCash && dto.appliedInvoiceId) {
+      throw new BadRequestException(
+        'Faktur yang dipotong wajib kosong untuk penyelesaian Tunai.',
+      );
+    }
+    if (!isCash && !dto.appliedInvoiceId) {
+      throw new BadRequestException(
+        'Pilih faktur pembelian yang dipotong ("Dipotongkan ke Faktur"), atau pilih penyelesaian Tunai.',
+      );
+    }
+  }
+
+  /** Faktur yang dipotong wajib masih berlaku dan milik supplier yang sama. */
+  private async assertAppliedInvoice(
+    dto: CreatePurchaseReturnDto,
+    manager: EntityManager,
+  ): Promise<void> {
+    if (!dto.appliedInvoiceId) return;
+    const rows: { supplier_id: string; posting_status: string }[] =
+      await manager.query(
+        `SELECT supplier_id, posting_status FROM purchase_invoices WHERE id = $1`,
+        [dto.appliedInvoiceId],
+      );
+    if (rows.length === 0) {
+      throw new BadRequestException('Faktur yang dipotong tidak ditemukan.');
+    }
+    if (rows[0].posting_status !== 'POSTED') {
+      throw new BadRequestException('Faktur yang dipotong sudah VOID.');
+    }
+    if (rows[0].supplier_id !== dto.supplierId) {
+      throw new BadRequestException(
+        'Faktur yang dipotong harus milik supplier yang sama dengan retur ini.',
+      );
+    }
+  }
+
+  /**
+   * Nilai retur tidak boleh melebihi sisa tagihan faktur yang dipotong —
+   * "sisa faktur" dari PaymentsService (satu logika semua modul, terkunci
+   * FOR UPDATE). Saat revisi, header masih memuat total LAMA dan sudah
+   * menunjuk faktur ini, jadi nilainya sendiri ditambahkan kembali.
+   */
+  private async assertWithinAppliedOutstanding(
+    purchaseReturnId: string,
+    appliedInvoiceId: string,
+    totalAgreedCents: number,
+    manager: EntityManager,
+  ): Promise<void> {
+    const { outstandingCents } =
+      await this.paymentsService.lockInvoiceAndGetOutstandingCents(
+        PaymentInvoiceType.PURCHASE,
+        appliedInvoiceId,
+        manager,
+      );
+    const ownRows: { subtotal_agreed_amount: string }[] = await manager.query(
+      `SELECT subtotal_agreed_amount FROM purchase_returns WHERE id = $1`,
+      [purchaseReturnId],
+    );
+    const availableCents =
+      outstandingCents +
+      toCents(Number(ownRows[0]?.subtotal_agreed_amount ?? 0));
+    if (totalAgreedCents > availableCents) {
+      const invoiceNumber = await this.readInvoiceNumber(
+        appliedInvoiceId,
+        manager,
+      );
+      throw new BadRequestException(
+        `Nilai retur Rp ${fromCents(totalAgreedCents).toLocaleString('id-ID')} melebihi sisa tagihan faktur ${invoiceNumber ?? ''} (sisa Rp ${fromCents(Math.max(availableCents, 0)).toLocaleString('id-ID')}). Pilih faktur lain, atau selesaikan Tunai.`,
+      );
+    }
+  }
+
+  private async readInvoiceNumber(
+    invoiceId: string,
+    manager: EntityManager,
+  ): Promise<string | null> {
+    const rows: { invoice_number: string }[] = await manager.query(
+      `SELECT invoice_number FROM purchase_invoices WHERE id = $1`,
+      [invoiceId],
+    );
+    return rows[0]?.invoice_number ?? null;
   }
 
   private async resolveLineContexts(

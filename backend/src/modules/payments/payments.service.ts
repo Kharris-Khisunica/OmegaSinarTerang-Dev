@@ -40,13 +40,17 @@ import { clearDiscrepancyFlags } from './payment-batch-void.hook';
 // (bukan >=), tidak pernah diblokir, tidak ada batas nominal.
 const DISCREPANCY_FLAG_THRESHOLD_CENTS = 1_000_000;
 
+// Nomor faktur yang ditulis di teks permintaan persetujuan; sisanya dihitung.
+const CONTEXT_INVOICE_LIMIT = 5;
+
 type QueryRunner = DataSource | EntityManager;
 
-interface PendingCashOutflowApproval {
-  lineIndex: number;
-  methodIndex: number;
-  accountId: string;
-  amount: number;
+interface CashOutflowApproval {
+  /** Dicocokkan persis saat dieksekusi (payload-matchers.ts, §2.19). */
+  payload: {
+    amount: number;
+    lines: { invoiceId: string; accountId: string; amount: number }[];
+  };
   contextSummary: string;
 }
 
@@ -197,8 +201,9 @@ export class PaymentsService {
    * dibayar. `partyId` sekarang OPSIONAL — kosong
    * = lintas pihak, dipakai grid Kas & Bank multi-baris (PaymentsService
    * .confirm() sudah menerima lines lintas pihak dalam satu batch sejak
-   * Hari 27, lihat komentar kelas ini). `search` (nomor faktur) + `limit`
-   * mencegah daftar lintas pihak membanjiri layar. `partyId`/`partyName`
+   * Hari 27, lihat komentar kelas ini). Tanpa `limit` = SEMUA faktur terbuka:
+   * batas bawaan 50 dulu memotong faktur TERBARU tanpa pemberitahuan (urutan
+   * tertua dulu), padahal faktur itulah yang paling sering dibayar. `partyId`/`partyName`
    * dikirim PER BARIS (bukan sekali di header) karena satu daftar sekarang
    * bisa mencampur banyak pihak sekaligus.
    */
@@ -223,9 +228,8 @@ export class PaymentsService {
           inv.invoiceNumber.toLowerCase().includes(searchLower),
         )
       : outstanding;
-    const limit = dto.limit ?? 50;
     return {
-      invoices: filtered.slice(0, limit).map((inv) => ({
+      invoices: filtered.slice(0, dto.limit).map((inv) => ({
         invoiceId: inv.id,
         invoiceNumber: inv.invoiceNumber,
         invoiceDate: inv.invoiceDate,
@@ -390,11 +394,14 @@ export class PaymentsService {
    *    §2.18/§4) dihitung ke `applied_invoice_id` — faktur yang DIPOTONG,
    *    boleh beda dari faktur asal sejak 12 Des 2026 (faktur tgl 5 dipotong
    *    retur faktur tgl 4); NULL (retur lama) = faktur asal.
+   *  - PURCHASE: retur pembelian settlement_type=REDUCE_INVOICE dihitung ke
+   *    `applied_invoice_id` (31 Des 2026). Barangnya tetap tidak menunjuk
+   *    faktur ASAL (CLAUDE.md §3 "Bad stock"), tapi potongannya wajib jatuh
+   *    ke satu faktur supplier itu — tanpa ini buku besar turun sementara
+   *    sisa faktur & Laporan Hutang tidak.
    *  - SALES & PURCHASE: baris Kompensasi Hutang-Piutang POSTED (dokumen KP,
    *    12 Des 2026 — barter: hutang ke Bapak A dikompensasikan dengan
    *    piutang Bapak A).
-   * Retur pembelian TIDAK mengurangi faktur pembelian tertentu (CLAUDE.md §3
-   * "Bad stock" — di-scope ke supplier, bukan faktur).
    */
   async getAlreadyReducedCents(
     invoiceType: PaymentInvoiceType,
@@ -422,6 +429,19 @@ export class PaymentsService {
            WHERE settlement_type = 'REDUCE_INVOICE'
              AND posting_status = 'POSTED'
              AND COALESCE(applied_invoice_id, sales_invoice_id) = ANY($1::uuid[])
+           GROUP BY 1`,
+          [invoiceIds],
+        ),
+      );
+    } else {
+      add(
+        await runner.query(
+          `SELECT applied_invoice_id AS invoice_id,
+                  SUM(subtotal_agreed_amount) AS total
+           FROM purchase_returns
+           WHERE settlement_type = 'REDUCE_INVOICE'
+             AND posting_status = 'POSTED'
+             AND applied_invoice_id = ANY($1::uuid[])
            GROUP BY 1`,
           [invoiceIds],
         ),
@@ -496,23 +516,26 @@ export class PaymentsService {
    * `POST /payments/confirm` (Hari 27, koreksi 26 Sep 2026 — metode per baris
    * faktur) — satu jurnal balanced per batch, disusun
    * writeLinesAndBuildJournal() (dipakai bersama reviseBatch()).
+   * `authorizationRequestId` = persetujuan CASH_OUTFLOW, SATU per entri.
    */
   async confirm(
     dto: ConfirmPaymentDto,
     user: AuthenticatedUser,
+    authorizationRequestId?: string,
   ): Promise<ConfirmPaymentResult> {
     await this.assertCashAccounts(dto.lines);
-    const pendingApprovals = await this.collectCashOutflowApprovals(
+    const outflowApproval = await this.preflightCashOutflow(
       dto.invoiceType,
       dto.lines,
       user,
+      authorizationRequestId,
     );
 
     return this.dataSource.transaction(async (manager) => {
-      await this.consumeCashOutflowApprovals(
-        pendingApprovals,
-        dto.lines,
+      await this.consumeCashOutflow(
+        outflowApproval,
         user,
+        authorizationRequestId,
         manager,
       );
 
@@ -586,6 +609,7 @@ export class PaymentsService {
     dto: RevisePaymentDto,
     user: AuthenticatedUser,
     authorizationRequestId: string | undefined,
+    cashOutflowAuthorizationRequestId?: string,
   ): Promise<ConfirmPaymentResult> {
     const existing = await this.dataSource.manager.findOne(PaymentBatch, {
       where: { id },
@@ -610,10 +634,11 @@ export class PaymentsService {
     }
 
     await this.assertCashAccounts(dto.lines);
-    const pendingApprovals = await this.collectCashOutflowApprovals(
+    const outflowApproval = await this.preflightCashOutflow(
       dto.invoiceType,
       dto.lines,
       user,
+      cashOutflowAuthorizationRequestId,
     );
 
     await this.printLockService.preflight({
@@ -655,10 +680,10 @@ export class PaymentsService {
       const wasPrinted =
         existing.printStatus === PaymentBatchPrintStatus.PRINTED;
 
-      await this.consumeCashOutflowApprovals(
-        pendingApprovals,
-        dto.lines,
+      await this.consumeCashOutflow(
+        outflowApproval,
         user,
+        cashOutflowAuthorizationRequestId,
         manager,
       );
 
@@ -734,81 +759,125 @@ export class PaymentsService {
   }
 
   /**
-   * CASH_OUTFLOW (CLAUDE.md §5) — hanya arah PURCHASE (uang keluar). Dicek
-   * DULU di luar transaction (pola sama operational-expenses.service.ts)
-   * supaya authorization_requests baru tidak ikut rollback kalau 412
-   * dilempar. Satu metode belum disetujui -> berhenti di situ; metode
-   * berikutnya yang juga butuh approval baru kelihatan di percobaan retry
-   * selanjutnya (payload {accountId, amount} per baris METODE, diindeks
-   * lineIndex+methodIndex sejak metode pindah ke per baris faktur).
+   * CASH_OUTFLOW (CLAUDE.md §5) — hanya arah PURCHASE (uang keluar). SATU
+   * persetujuan per ENTRI, memuat semua faktur yang dibayar dari akun
+   * requires_outflow_approval (pola sama SELL_BELOW_COST §2.17: satu per
+   * dokumen, bukan per baris). Ambang dibandingkan dengan TOTAL per akun di
+   * entri ini, sama seperti Biaya Operasional — memecah satu pengeluaran ke
+   * beberapa baris tidak melewati ambang.
    */
-  private async collectCashOutflowApprovals(
+  private async evaluateCashOutflow(
+    invoiceType: PaymentInvoiceType,
+    lines: ConfirmPaymentLineDto[],
+  ): Promise<CashOutflowApproval | null> {
+    if (invoiceType !== PaymentInvoiceType.PURCHASE) {
+      return null;
+    }
+    const centsByAccount = new Map<string, number>();
+    for (const line of lines) {
+      for (const m of line.methods) {
+        centsByAccount.set(
+          m.cashAccountId,
+          (centsByAccount.get(m.cashAccountId) ?? 0) + toCents(m.amount),
+        );
+      }
+    }
+    const thresholdCents = toCents(await this.readCashOutflowThreshold());
+    const accountRows: { id: string; code: string; name: string }[] =
+      await this.dataSource.query(
+        `SELECT id, code, name FROM chart_of_accounts
+         WHERE requires_outflow_approval AND id = ANY($1::uuid[])
+         ORDER BY code`,
+        [[...centsByAccount.keys()]],
+      );
+    const flagged = accountRows.filter(
+      (a) => (centsByAccount.get(a.id) ?? 0) > thresholdCents,
+    );
+    if (flagged.length === 0) {
+      return null;
+    }
+
+    const flaggedIds = new Set(flagged.map((a) => a.id));
+    const payloadLines = lines.flatMap((line) =>
+      line.methods
+        .filter((m) => flaggedIds.has(m.cashAccountId))
+        .map((m) => ({
+          invoiceId: line.invoiceId,
+          accountId: m.cashAccountId,
+          amount: m.amount,
+        })),
+    );
+    const totalCents = flagged.reduce(
+      (s, a) => s + (centsByAccount.get(a.id) ?? 0),
+      0,
+    );
+
+    // Akun, supplier, dan nomor faktur — bukan UUID: penyetuju menilai
+    // permintaan dari teks ini apa adanya di Antrian Persetujuan.
+    const invoiceRows: { invoice_number: string; supplier_name: string }[] =
+      await this.dataSource.query(
+        `SELECT pi.invoice_number, sup.name AS supplier_name
+         FROM purchase_invoices pi
+         JOIN suppliers sup ON sup.id = pi.supplier_id
+         WHERE pi.id = ANY($1::uuid[])
+         ORDER BY pi.invoice_number`,
+        [[...new Set(payloadLines.map((l) => l.invoiceId))]],
+      );
+    const accountText = flagged
+      .map(
+        (a) =>
+          `${a.code} ${a.name} ${rupiahText(centsByAccount.get(a.id) ?? 0)}`,
+      )
+      .join(', ');
+    const invoiceText = invoiceRows
+      .slice(0, CONTEXT_INVOICE_LIMIT)
+      .map((r) => `${r.invoice_number} ${r.supplier_name}`)
+      .join(', ');
+    const restCount = invoiceRows.length - CONTEXT_INVOICE_LIMIT;
+    return {
+      payload: { amount: fromCents(totalCents), lines: payloadLines },
+      contextSummary:
+        `Pengeluaran Kas ${rupiahText(totalCents)} dari ${accountText}` +
+        ` untuk ${invoiceText}${restCount > 0 ? ` dan ${restCount} faktur lain` : ''}`,
+    };
+  }
+
+  /**
+   * Dipanggil DI LUAR transaction supaya baris authorization_requests baru
+   * tidak ikut rollback saat 412 dilempar (pola sama
+   * operational-expenses.service.ts).
+   */
+  private async preflightCashOutflow(
     invoiceType: PaymentInvoiceType,
     lines: ConfirmPaymentLineDto[],
     user: AuthenticatedUser,
-  ): Promise<PendingCashOutflowApproval[]> {
-    const methodsNeedingApproval: PendingCashOutflowApproval[] = [];
-    if (invoiceType !== PaymentInvoiceType.PURCHASE) {
-      return methodsNeedingApproval;
-    }
-    const threshold = await this.readCashOutflowThreshold();
-    for (let li = 0; li < lines.length; li++) {
-      const methods = lines[li].methods;
-      for (let mi = 0; mi < methods.length; mi++) {
-        const method = methods[mi];
-        const rows: {
-          requires_outflow_approval: boolean;
-          code: string;
-          name: string;
-        }[] = await this.dataSource.query(
-          `SELECT requires_outflow_approval, code, name FROM chart_of_accounts WHERE id = $1`,
-          [method.cashAccountId],
-        );
-        if (rows[0]?.requires_outflow_approval && method.amount > threshold) {
-          // Kode + nama akun, bukan UUID — supervisor menilai permintaan
-          // dari teks ini apa adanya di Antrian Persetujuan.
-          const contextSummary = `Pengeluaran Kas ${method.amount.toLocaleString('id-ID')} dari akun ${rows[0].code} ${rows[0].name}`;
-          methodsNeedingApproval.push({
-            lineIndex: li,
-            methodIndex: mi,
-            accountId: method.cashAccountId,
-            amount: method.amount,
-            contextSummary,
-          });
-          if (!method.authorizationRequestId) {
-            await this.stepUpService.requireApproval({
-              user,
-              actionType: ActionType.CASH_OUTFLOW,
-              payload: {
-                accountId: method.cashAccountId,
-                amount: method.amount,
-              },
-              contextSummary,
-            });
-          }
-        }
-      }
-    }
-    return methodsNeedingApproval;
-  }
-
-  private async consumeCashOutflowApprovals(
-    pending: PendingCashOutflowApproval[],
-    lines: ConfirmPaymentLineDto[],
-    user: AuthenticatedUser,
-    manager: EntityManager,
-  ): Promise<void> {
-    for (const item of pending) {
-      const method = lines[item.lineIndex].methods[item.methodIndex];
+    authorizationRequestId: string | undefined,
+  ): Promise<CashOutflowApproval | null> {
+    const approval = await this.evaluateCashOutflow(invoiceType, lines);
+    if (approval && !authorizationRequestId) {
       await this.stepUpService.requireApproval({
         user,
         actionType: ActionType.CASH_OUTFLOW,
-        payload: { accountId: item.accountId, amount: item.amount },
-        contextSummary: item.contextSummary,
-        authorizationRequestId: method.authorizationRequestId,
-        manager,
+        ...approval,
       });
     }
+    return approval;
+  }
+
+  private async consumeCashOutflow(
+    approval: CashOutflowApproval | null,
+    user: AuthenticatedUser,
+    authorizationRequestId: string | undefined,
+    manager: EntityManager,
+  ): Promise<void> {
+    if (!approval) return;
+    await this.stepUpService.requireApproval({
+      user,
+      actionType: ActionType.CASH_OUTFLOW,
+      ...approval,
+      authorizationRequestId,
+      manager,
+    });
   }
 
   /**
@@ -1147,7 +1216,7 @@ export class PaymentsService {
       party_names: string | null;
       party_count: string;
     }[] = await this.dataSource.query(
-      `SELECT pb.id, pb.batch_number, pb.payment_date, pb.total_amount,
+      `SELECT pb.id, pb.batch_number, pb.payment_date::text AS payment_date, pb.total_amount,
               pb.posting_status, pb.print_status, pb.created_at,
               (SELECT p.invoice_type FROM payments p WHERE p.payment_batch_id = pb.id LIMIT 1) AS invoice_type,
               (SELECT string_agg(DISTINCT COALESCE(cust.name, sup.name), ', ')
@@ -1366,6 +1435,10 @@ function toCents(value: number): number {
 
 function fromCents(cents: number): number {
   return cents / 100;
+}
+
+function rupiahText(cents: number): string {
+  return `Rp ${fromCents(cents).toLocaleString('id-ID')}`;
 }
 
 function parseDateOnly(value: string): Date {

@@ -29,6 +29,7 @@ interface ReturnDetail {
   supplierId: string
   unitMode: 'BESAR' | 'KECIL'
   settlementType: 'REDUCE_INVOICE' | 'CASH'
+  appliedInvoiceNumber: string | null
   subtotalAgreedAmount: string
   totalCostBasis: string
   differenceAmount: string
@@ -205,7 +206,7 @@ function triggerPrint() {
             <span>Tanggal: {{ formatDate(purchaseReturn.returnDate) }}</span>
             <span>Supplier: {{ supplierLabel }}</span>
             <span>Satuan: {{ UNIT_MODE_LABEL[purchaseReturn.unitMode] }}</span>
-            <span>Penyelesaian: {{ SETTLEMENT_LABEL[purchaseReturn.settlementType] }}</span>
+            <span>Penyelesaian: {{ SETTLEMENT_LABEL[purchaseReturn.settlementType] }}{{ purchaseReturn.appliedInvoiceNumber ? ` (${purchaseReturn.appliedInvoiceNumber})` : '' }}</span>
           </div>
           <div
             v-if="pages.length > 1"

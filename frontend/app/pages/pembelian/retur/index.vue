@@ -164,6 +164,14 @@ const returnDate = ref(todayIso())
 const unitMode = ref<UnitMode | null>(null)
 const settlementType = ref<SettlementType | null>(null)
 const cashAccountId = ref<string | undefined>(undefined)
+// Faktur pembelian yang sisa tagihannya dipotong retur ini (Kurangi Hutang).
+const appliedInvoiceId = ref<string | undefined>(undefined)
+interface OpenInvoiceRow { invoiceId: string, invoiceNumber: string, invoiceDate: string, outstanding: number }
+const openInvoices = ref<OpenInvoiceRow[]>([])
+const loadingOpenInvoices = ref(false)
+// Mode Ubah: potongan retur ini sendiri sudah mengurangi sisa faktur itu --
+// dikembalikan dulu ke sisa yang ditampilkan (backend menghitung sama).
+let ownDeduction: OpenInvoiceRow | null = null
 const notes = ref('')
 const candidates = ref<CandidateRow[]>([])
 const loadingCandidates = ref(false)
@@ -176,6 +184,7 @@ const draftData = computed(() => ({
   unitMode: unitMode.value,
   settlementType: settlementType.value,
   cashAccountId: cashAccountId.value,
+  appliedInvoiceId: appliedInvoiceId.value,
   notes: notes.value
 }))
 let entriSnapshot = JSON.stringify(draftData.value)
@@ -187,6 +196,9 @@ function resetEntriForm() {
   unitMode.value = null
   settlementType.value = null
   cashAccountId.value = undefined
+  appliedInvoiceId.value = undefined
+  openInvoices.value = []
+  ownDeduction = null
   notes.value = ''
   candidates.value = []
   entriSnapshot = JSON.stringify(draftData.value)
@@ -210,6 +222,9 @@ interface ReturnForRevise {
   unitMode: UnitMode
   settlementType: SettlementType
   cashAccountId: string | null
+  appliedInvoiceId: string | null
+  appliedInvoiceNumber: string | null
+  subtotalAgreedAmount: string
   notes: string | null
   postingStatus: 'POSTED' | 'VOIDED'
   lines: { productId: string, qtyInput: string, qtyBaseUnit: string, agreedUnitPrice: string, agreedAmount: string, costBasisUnitCost: string }[]
@@ -230,6 +245,15 @@ async function openRevise(returnId: string, reason: string) {
     unitMode.value = ret.unitMode
     settlementType.value = ret.settlementType
     cashAccountId.value = ret.cashAccountId ?? undefined
+    appliedInvoiceId.value = ret.appliedInvoiceId ?? undefined
+    ownDeduction = ret.appliedInvoiceId
+      ? {
+          invoiceId: ret.appliedInvoiceId,
+          invoiceNumber: ret.appliedInvoiceNumber ?? '',
+          invoiceDate: '',
+          outstanding: Number(ret.subtotalAgreedAmount)
+        }
+      : null
     notes.value = ret.notes ?? ''
     pendingReviseLines = ret.lines.map(l => ({
       productId: l.productId,
@@ -253,6 +277,7 @@ function restoreDraft(d: unknown) {
   unitMode.value = draft.unitMode
   settlementType.value = draft.settlementType
   cashAccountId.value = draft.cashAccountId
+  appliedInvoiceId.value = draft.appliedInvoiceId
   notes.value = draft.notes
 }
 function closeEntri() {
@@ -316,8 +341,42 @@ watch(supplierId, async (id) => {
 
 function setSettlementType(type: SettlementType) {
   settlementType.value = type
-  if (type !== 'CASH') cashAccountId.value = undefined
+  if (type === 'CASH') appliedInvoiceId.value = undefined
+  else cashAccountId.value = undefined
 }
+
+watch([supplierId, settlementType], async ([id, type]) => {
+  openInvoices.value = []
+  if (!id || type !== 'REDUCE_INVOICE') return
+  loadingOpenInvoices.value = true
+  try {
+    const res = await api.get<{ invoices: OpenInvoiceRow[] }>('/payments/open-invoices', {
+      invoiceType: 'PURCHASE', partyId: id
+    })
+    // Supplier/penyelesaian sudah diganti lagi selagi menunggu.
+    if (supplierId.value !== id || settlementType.value !== type) return
+    const own = ownDeduction
+    const rows = res.invoices.map(inv =>
+      inv.invoiceId === own?.invoiceId ? { ...inv, outstanding: inv.outstanding + own.outstanding } : inv)
+    // Faktur yang habis terpotong oleh retur ini sendiri tidak lagi "terbuka".
+    if (own && !rows.some(r => r.invoiceId === own.invoiceId)) rows.unshift(own)
+    openInvoices.value = rows
+    if (!rows.some(r => r.invoiceId === appliedInvoiceId.value)) appliedInvoiceId.value = undefined
+  } catch (err) {
+    bannerError.value = getErrorMessage(err, 'Gagal memuat faktur terbuka supplier ini.')
+  } finally {
+    loadingOpenInvoices.value = false
+  }
+})
+
+const appliedInvoiceOptions = computed<SelectOption[]>(() => openInvoices.value.map(inv => ({
+  label: [
+    inv.invoiceNumber,
+    inv.invoiceDate && ddmmyyyy(inv.invoiceDate),
+    `sisa ${rupiah(inv.outstanding, { bare: true })}`
+  ].filter(Boolean).join(' · '),
+  value: inv.invoiceId
+})))
 
 // N2/N3: kalkulasi live (ESTIMASI, fifoNextUnitCost = lot TERTUA apa adanya
 // dari GET /purchase-returns/bad-stock) -- calculatePurchaseReturn (N8) tidak
@@ -436,6 +495,9 @@ function validate(): string | null {
   if (!unitMode.value) return 'Pilih satuan retur (Besar/Kecil).'
   if (!settlementType.value) return 'Pilih cara penyelesaian.'
   if (settlementType.value === 'CASH' && !cashAccountId.value) return 'Pilih akun kas/bank.'
+  if (settlementType.value === 'REDUCE_INVOICE' && !appliedInvoiceId.value) {
+    return 'Pilih faktur pembelian yang dipotong, atau pilih penyelesaian Tunai.'
+  }
   if (checkedRows.value.length === 0) return 'Centang minimal satu barang untuk diretur.'
   for (const [i, row] of checkedRows.value.entries()) {
     if (!((row.qtyInput ?? 0) > 0)) return `Baris ${i + 1}: qty wajib diisi lebih dari 0.`
@@ -451,6 +513,7 @@ function buildPayload(): Record<string, unknown> {
     unitMode: unitMode.value,
     settlementType: settlementType.value,
     cashAccountId: settlementType.value === 'CASH' ? cashAccountId.value : undefined,
+    appliedInvoiceId: settlementType.value === 'REDUCE_INVOICE' ? appliedInvoiceId.value : undefined,
     notes: notes.value || undefined,
     lines: checkedRows.value.map(r => ({
       productId: r.productId,
@@ -720,6 +783,27 @@ onMounted(async () => {
               v-model="cashAccountId"
               :items="cashAccountOptions"
               placeholder="Pilih akun kas/bank..."
+              class="w-full"
+            />
+          </UFormField>
+
+          <UFormField
+            v-if="settlementType === 'REDUCE_INVOICE'"
+            label="Dipotongkan ke Faktur"
+            required
+            class="col-span-2"
+            hint="Sisa tagihan faktur pembelian ini berkurang sebesar nilai retur."
+          >
+            <USelect
+              v-model="appliedInvoiceId"
+              :items="appliedInvoiceOptions"
+              :loading="loadingOpenInvoices"
+              :disabled="!supplierId"
+              :placeholder="!supplierId
+                ? 'Pilih supplier dulu'
+                : !loadingOpenInvoices && appliedInvoiceOptions.length === 0
+                  ? 'Tidak ada faktur terbuka — pilih Tunai'
+                  : 'Pilih faktur pembelian...'"
               class="w-full"
             />
           </UFormField>

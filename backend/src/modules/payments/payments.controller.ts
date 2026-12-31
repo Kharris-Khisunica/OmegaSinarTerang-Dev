@@ -49,16 +49,23 @@ export class PaymentsController {
     return this.paymentsService.findOne(id);
   }
 
+  // x-authorization-request-id -> CASH_OUTFLOW, satu per entri (§5).
   @Roles(Role.MASTER, Role.OPERATOR)
   @Audit('CREATE', 'payment_batches')
   @Post('confirm')
   confirm(@Body() dto: ConfirmPaymentDto, @Req() req: RequestWithUser) {
-    return this.paymentsService.confirm(dto, req.user);
+    return this.paymentsService.confirm(
+      dto,
+      req.user,
+      headerValue(req, 'x-authorization-request-id'),
+    );
   }
 
-  // Revisi-di-tempat (pola §2.16a): x-authorization-request-id ->
-  // UNLOCK_PRINT intent EDIT (hanya kalau PRINTED) atau CASH_OUTFLOW per
-  // metode lewat body (sama seperti confirm).
+  // Revisi-di-tempat (pola §2.16a) — DUA gerbang independen:
+  //   x-authorization-request-id              -> UNLOCK_PRINT intent EDIT
+  //                                              (hanya kalau PRINTED)
+  //   x-cash-outflow-authorization-request-id -> CASH_OUTFLOW, dievaluasi
+  //                                              ulang atas isi baru
   @Roles(Role.MASTER, Role.OPERATOR)
   @Audit('REVISE', 'payment_batches')
   @Patch(':id/revise')
@@ -67,12 +74,12 @@ export class PaymentsController {
     @Body() dto: RevisePaymentDto,
     @Req() req: RequestWithUser,
   ) {
-    const headerId = req.headers['x-authorization-request-id'];
     return this.paymentsService.reviseBatch(
       id,
       dto,
       req.user,
-      Array.isArray(headerId) ? headerId[0] : headerId,
+      headerValue(req, 'x-authorization-request-id'),
+      headerValue(req, 'x-cash-outflow-authorization-request-id'),
     );
   }
 
@@ -98,20 +105,17 @@ export class PaymentsController {
     @Body() dto: VoidPaymentDto,
     @Req() req: RequestWithUser,
   ) {
-    const headerId = req.headers['x-authorization-request-id'];
-    const authorizationRequestId = Array.isArray(headerId)
-      ? headerId[0]
-      : headerId;
-    const voidHeaderId = req.headers['x-void-authorization-request-id'];
-    const voidAuthorizationRequestId = Array.isArray(voidHeaderId)
-      ? voidHeaderId[0]
-      : voidHeaderId;
     return this.paymentsService.voidBatch(
       id,
       dto,
       req.user,
-      authorizationRequestId,
-      voidAuthorizationRequestId,
+      headerValue(req, 'x-authorization-request-id'),
+      headerValue(req, 'x-void-authorization-request-id'),
     );
   }
+}
+
+function headerValue(req: Request, name: string): string | undefined {
+  const value = req.headers[name];
+  return Array.isArray(value) ? value[0] : value;
 }

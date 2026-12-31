@@ -866,13 +866,23 @@ export class DailyReportService {
           WHERE cl.invoice_type = 'PURCHASE' AND co.posting_status = 'POSTED'
             AND co.compensation_date <= $1
           GROUP BY cl.invoice_id
+       ),
+       ret AS (
+         SELECT applied_invoice_id AS invoice_id,
+                SUM(subtotal_agreed_amount) AS amt
+           FROM purchase_returns
+          WHERE posting_status = 'POSTED' AND settlement_type = 'REDUCE_INVOICE'
+            AND return_date <= $1
+          GROUP BY 1
        )
        SELECT (SELECT COALESCE(SUM(total_amount), 0) FROM inv) AS purchases,
               (SELECT COALESCE(SUM(subtotal_agreed_amount), 0) FROM purchase_returns
                 WHERE return_date = $1 AND posting_status = 'POSTED') AS returns,
-              (SELECT COALESCE(SUM(inv.total_amount - COALESCE(paid.amt, 0) - COALESCE(comp.amt, 0)), 0)
+              (SELECT COALESCE(SUM(inv.total_amount - COALESCE(paid.amt, 0) - COALESCE(comp.amt, 0)
+                                    - COALESCE(ret.amt, 0)), 0)
                  FROM inv LEFT JOIN paid ON paid.invoice_id = inv.id
-                 LEFT JOIN comp ON comp.invoice_id = inv.id) AS payable`,
+                 LEFT JOIN comp ON comp.invoice_id = inv.id
+                 LEFT JOIN ret ON ret.invoice_id = inv.id) AS payable`,
       [date],
     );
     const paymentsByAccount = await this.items(

@@ -23,6 +23,8 @@ interface ReturnDetail {
   returnDate: string
   unitMode: 'BESAR' | 'KECIL'
   settlementType: 'REDUCE_INVOICE' | 'CASH'
+  appliedInvoiceId: string | null
+  appliedInvoiceNumber: string | null
   subtotalAgreedAmount: string
   totalCostBasis: string
   differenceAmount: string
@@ -249,6 +251,13 @@ async function submitVoid() {
         </div>
         <div class="text-sm text-muted">
           {{ UNIT_MODE_LABEL[purchaseReturn.unitMode] }} · {{ SETTLEMENT_LABEL[purchaseReturn.settlementType] }}
+          <template v-if="purchaseReturn.appliedInvoiceNumber">
+            · dipotongkan ke
+            <NuxtLink
+              :to="`/pembelian/faktur/${purchaseReturn.appliedInvoiceId}`"
+              class="font-mono text-primary"
+            >{{ purchaseReturn.appliedInvoiceNumber }}</NuxtLink>
+          </template>
         </div>
         <div
           v-if="purchaseReturn.notes"

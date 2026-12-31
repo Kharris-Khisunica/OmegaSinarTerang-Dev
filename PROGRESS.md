@@ -4736,6 +4736,40 @@ tertulis, pola sama Payment §2.12.*
   `omega_dev` akan merah di spec SJ (`delivery_order_workers` tidak ada).
 - Manual browser E2E **belum** dilakukan. Tidak ada commit dibuat.
 
+### Revisi harga faktur yang sudah punya Surat Jalan (30 Des 2026)
+
+*Keputusan user 30 Des 2026 — belum dikonfirmasi ulang ke klien. Aturan
+lengkap di CLAUDE.md §2.16a.* Kasus: harga ditawar saat barang turun.
+
+- BE: `reviseInvoice()` → `resolvePriceOnlyRevision()` (diperiksa sebelum
+  gerbang persetujuan dan diulang di dalam transaction);
+  `DocumentReviseService` opsi `keepStock`; total baru < pembayaran → 400;
+  `findOne()` mengembalikan `hasDeliveryOrder` dan baris urut `line_order`.
+  Tanpa migration.
+- FE: layar ubah faktur mengunci semua field selain harga, diskon, termin,
+  salesman, dan alasan kalau `hasDeliveryOrder`.
+- Test: 4 test baru di `sales-invoices.service.spec.ts`. Manual browser E2E
+  **belum** dilakukan. Belum terpasang di toko.
+
+---
+
+### Perbaikan pengeluaran kas & retur pembelian (31 Des 2026)
+
+Ditemukan saat menelusuri pembayaran supplier di salinan data klien. Migration `1785080602998`.
+
+- **Persetujuan bank tidak pernah berhasil dari layar.** Frontend mengirim id persetujuan di
+  header, backend membacanya di body per metode → 412 berulang. Sekarang satu persetujuan per
+  entri, dibaca dari header; revisi punya header sendiri (dua gerbang berurutan).
+- **Daftar faktur terbuka terpotong 50** (faktur terbaru hilang tanpa pemberitahuan). Tanpa
+  `limit` = semua faktur.
+- **Retur pembelian "Kurangi Hutang" tidak mengurangi sisa faktur.** Sekarang wajib memilih
+  faktur yang dipotong (`applied_invoice_id`); ikut di sisa faktur, Laporan Hutang, closing
+  harian, detail & cetak retur, serta guard VOID/revisi faktur pembelian.
+- **Tanggal di daftar Penerimaan/Pengeluaran Kas mundur sehari** (DATE terkirim sebagai UTC).
+  Hanya tampilan; data tersimpan benar.
+- Retur pembelian `REDUCE_INVOICE` yang dibuat **sebelum** migration ini tidak punya faktur yang
+  dipotong — revisi retur itu dan pilih fakturnya.
+
 ---
 
 ## 5. UAT Mingguan

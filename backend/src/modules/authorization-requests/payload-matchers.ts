@@ -73,7 +73,10 @@ const PAYLOAD_MATCHERS: Partial<Record<string, PayloadMatcher>> = {
   // CLAUDE.md §5: "Pengeluaran kas besar butuh approval ... dipakai
   // StepUpService.requireApproval()". Kontrak payload minimal: akun kas yang
   // dipakai + nominal — dua-duanya wajib identik dengan yang disetujui.
-  [ActionType.CASH_OUTFLOW]: exactFields(['accountId', 'amount']),
+  // `lines` diisi Pengeluaran Kas saja (satu persetujuan per entri: faktur +
+  // akun + nominal tiap baris, tanpa accountId tunggal); Biaya Operasional
+  // tidak mengirimnya, jadi persetujuan keduanya tidak bisa saling tukar.
+  [ActionType.CASH_OUTFLOW]: exactFields(['accountId', 'amount', 'lines']),
 
   // Hari 13: mutasi BAD_STOCK -> STORE (barang jadi bisa dijual lagi lagi,
   // CLAUDE.md §3 "Bad stock"). Satu approval per DOKUMEN mutasi (bisa

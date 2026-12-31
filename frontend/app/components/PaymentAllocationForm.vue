@@ -66,7 +66,7 @@ const emit = defineEmits<{
 }>()
 
 interface CashAccountOption { id: string, code: string, name: string }
-interface MethodRow { cashAccountId: string | undefined, amount: number | undefined, authorizationRequestId?: string }
+interface MethodRow { cashAccountId: string | undefined, amount: number | undefined }
 
 interface OpenInvoiceApiRow extends Record<string, unknown> {
   invoiceId: string
@@ -102,6 +102,7 @@ interface DraftRow {
 
 const api = useApi()
 const { withStepUp } = useStepUp()
+const { getOne } = useAuthorizationRequests()
 const { format: rupiah } = useRupiah()
 const { loadCustomerMap } = useSalesInvoiceLookups()
 const { loadSupplierMap } = usePurchaseInvoiceLookups()
@@ -399,7 +400,7 @@ function linesToSubmit() {
   return rows.value.map(r => ({
     invoiceId: r.invoiceId,
     settleInFull: r.settleInFull,
-    methods: r.methods.map(m => ({ cashAccountId: m.cashAccountId, amount: m.amount, authorizationRequestId: m.authorizationRequestId }))
+    methods: r.methods.map(m => ({ cashAccountId: m.cashAccountId, amount: m.amount }))
   }))
 }
 
@@ -419,6 +420,32 @@ function requestConfirm() {
   void submitConfirm()
 }
 
+/**
+ * Revisi punya DUA gerbang step-up independen: CASH_OUTFLOW (isi baru keluar
+ * dari akun yang wajib persetujuan) dan UNLOCK_PRINT (batch sudah dicetak).
+ * withStepUp() hanya menangani satu per panggilan, jadi tiap persetujuan
+ * disimpan ke header miliknya (dikenali dari actionType, bukan urutan) lalu
+ * endpoint dipanggil lagi — pola sama performRevise() di
+ * penjualan/faktur/index.vue.
+ */
+async function performRevise<T>(call: (headers: Record<string, string>) => Promise<T>): Promise<T> {
+  const SKIP = Symbol('revise-round-skip')
+  const approvedHeaders: Record<string, string> = {}
+  for (let round = 0; round < 2; round++) {
+    const result = await withStepUp<T | typeof SKIP>(async (headers) => {
+      if (!headers) return call(approvedHeaders)
+      const approvedId = headers['x-authorization-request-id'] as string
+      const { actionType } = await getOne(approvedId)
+      approvedHeaders[actionType === 'CASH_OUTFLOW'
+        ? 'x-cash-outflow-authorization-request-id'
+        : 'x-authorization-request-id'] = approvedId
+      return SKIP
+    })
+    if (result !== SKIP) return result as T
+  }
+  return call(approvedHeaders)
+}
+
 async function submitConfirm() {
   discrepancyConfirmOpen.value = false
   confirmSubmitting.value = true
@@ -431,15 +458,15 @@ async function submitConfirm() {
   }
   try {
     const revise = props.revise
-    const result = await withStepUp(headers =>
-      revise
-        ? api.patch<{ paymentBatch: { id: string } }>(
-            `/payments/${revise.batchId}/revise`,
-            { ...body, reason: revise.reason || undefined },
-            headers
-          )
-        : api.post<{ paymentBatch: { id: string } }>('/payments/confirm', body, headers)
-    )
+    const result = revise
+      ? await performRevise(headers => api.patch<{ paymentBatch: { id: string } }>(
+          `/payments/${revise.batchId}/revise`,
+          { ...body, reason: revise.reason || undefined },
+          headers
+        ))
+      : await withStepUp(headers =>
+          api.post<{ paymentBatch: { id: string } }>('/payments/confirm', body, headers)
+        )
     if (!revise) resetForm()
     emit('confirmed', result.paymentBatch.id)
   } catch (err) {

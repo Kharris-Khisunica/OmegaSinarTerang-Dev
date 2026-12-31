@@ -68,6 +68,11 @@ export class PurchaseReturn {
   @Column({ name: 'cash_account_id', type: 'uuid', nullable: true })
   cashAccountId: string | null;
 
+  // Faktur pembelian yang sisa tagihannya dipotong (REDUCE_INVOICE). NULL
+  // untuk CASH dan retur sebelum 31 Des 2026.
+  @Column({ name: 'applied_invoice_id', type: 'uuid', nullable: true })
+  appliedInvoiceId: string | null;
+
   @Column({
     name: 'subtotal_agreed_amount',
     type: 'numeric',

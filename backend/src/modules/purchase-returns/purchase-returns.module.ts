@@ -9,6 +9,7 @@ import { DocumentReviseModule } from '../../core/document-revise/document-revise
 import { StepUpModule } from '../../core/step-up/step-up.module';
 import { VoidModule } from '../../core/void/void.module';
 import { PurchaseReturnVoidHook } from './purchase-return-void.hook';
+import { PaymentsModule } from '../payments/payments.module';
 import { Warehouse } from '../warehouses/entities/warehouse.entity';
 import { PurchaseReturnLine } from './entities/purchase-return-line.entity';
 import { PurchaseReturn } from './entities/purchase-return.entity';
@@ -28,6 +29,8 @@ import { PurchaseReturnsService } from './purchase-returns.service';
     VoidModule,
     StepUpModule,
     DocumentReviseModule,
+    // Sisa tagihan faktur yang dipotong retur.
+    PaymentsModule,
   ],
   controllers: [PurchaseReturnsController],
   providers: [PurchaseReturnsService, PurchaseReturnVoidHook],

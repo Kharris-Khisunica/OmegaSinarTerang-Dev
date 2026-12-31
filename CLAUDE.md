@@ -259,9 +259,18 @@ transaksi. Cabang kedua = proyek terpisah berskala minggu, bukan setelan.
       belakang melewati kontrol itu).
     - Faktur pembelian yang barangnya **sudah terjual sebagian** tidak bisa direvisi
       (`StockRecorderService.assertLotsUnconsumed`, batas yang sama dengan VOID) — jalan
-      keluarnya Retur Pembelian. Faktur penjualan yang **sudah punya Surat Jalan atau
-      Retur Penjualan** juga tidak bisa direvisi (baris lama dirujuk FK sungguhan dari
-      `delivery_order_lines`/`sales_return_lines`) — jalan keluarnya VOID + faktur baru.
+      keluarnya Retur Pembelian. Faktur penjualan yang **sudah punya Retur
+      Penjualan** juga tidak bisa direvisi (baris lama dirujuk FK sungguhan dari
+      `sales_return_lines`) — jalan keluarnya VOID + faktur baru.
+    - **Faktur yang sudah punya Surat Jalan: hanya harga** *(keputusan user 30 Des 2026,
+      belum dikonfirmasi ulang ke klien)*. Pelanggan sering menawar saat barang turun,
+      sesudah SJ dicetak. Harga/diskon faktur (+ termin, salesman) boleh direvisi; barang,
+      qty, satuan, pelanggan, tanggal, saluran, dan SO wajib sama, alasan wajib diisi.
+      Baris faktur di-UPDATE di tempat (id tetap, FK `delivery_order_lines` aman) dan
+      **stok/HPP tidak disentuh** (`DocumentReviseService` `keepStock`) — hanya jurnal
+      dibalik + diposting ulang. Kunci cetak & `SELL_BELOW_COST` tetap berlaku. Ditolak
+      kalau total baru < yang sudah dibayar. TOTAL FAKTUR di SJ yang sudah tercetak bisa
+      berbeda — disengaja. SJ yang sudah VOID tetap dihitung "punya SJ".
     - **Retur Penjualan & Retur Pembelian** memakai mesin yang sama sejak 6 Okt 2026
       (`need_fixing.md` #19): `PATCH /sales-returns/:id/revise` & `/purchase-returns/:id/
       revise`. Faktur asal (RJ) / supplier (RB) **tidak bisa diganti** — jalan keluarnya
@@ -489,6 +498,12 @@ transaksi. Cabang kedua = proyek terpisah berskala minggu, bukan setelan.
   Lot dari faktur pembelian terisi; lot dari retur pelanggan bisa NULL.
 - Alur retur: pilih **supplier** dulu → daftar BS **disaring ke produk yang pernah dibeli
   dari supplier itu** → pilih barang. Tidak menunjuk faktur pembelian asal.
+- **Retur "Kurangi Hutang" wajib memilih faktur yang dipotong** *(31 Des 2026, keputusan user,
+  belum dikonfirmasi ulang ke klien)*: `purchase_returns.applied_invoice_id`, pola sama retur
+  penjualan. Faktur supplier yang sama, nilai retur ≤ sisa tagihan; bukan faktur **asal** barang.
+  Tanpa ini Hutang Usaha turun tapi sisa faktur & Laporan Hutang tidak. Tidak ada faktur terbuka
+  → Tunai. Faktur yang sudah dipotong retur tidak bisa di-VOID/direvisi sebelum retur itu
+  di-VOID (`invoice-offset-guard.ts`).
 - **BS → STORE wajib otorisasi supervisor** (barang jadi bisa dijual lagi).
   Arah sebaliknya (STORE → BS) bebas.
 - **Tukar barang dengan supplier = dua dokumen**, bukan satu: Retur Pembelian (`RB`)
@@ -848,6 +863,10 @@ dicentang Master untuk akun Kas Besar, ambang di `settings.cash_outflow_approval
 Karena syaratnya bergantung pada isi transaksi (bukan sekadar role), dipakai
 `StepUpService.requireApproval()` yang dipanggil **dari dalam service** dan melempar 412
 dengan kontrak yang sama seperti guard — frontend cukup punya satu jalur penanganan.
+Di layar Pengeluaran Kas: **satu persetujuan per entri** (31 Des 2026), mencakup semua baris dari
+akun yang wajib persetujuan; payload mengikat faktur + akun + nominal tiap baris. Ambang
+dibandingkan dengan **total per akun**. Revisi memakai header sendiri
+(`x-cash-outflow-authorization-request-id`), terpisah dari `UNLOCK_PRINT`.
 
 ---
 

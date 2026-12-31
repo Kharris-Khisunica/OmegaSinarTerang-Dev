@@ -28,6 +28,7 @@ export class OpenInvoicesQueryDto {
   @IsString()
   search?: string;
 
+  // Kosong = semua faktur terbuka (tidak ada pemotongan diam-diam).
   @IsOptional()
   @Type(() => Number)
   @IsInt()

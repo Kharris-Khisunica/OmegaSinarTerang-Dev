@@ -11,6 +11,7 @@ import { EntityManager } from 'typeorm';
  *  - (SALES) Retur Penjualan yang DIPOTONGKAN ke faktur ini padahal faktur
  *    asalnya faktur lain / tanpa faktur. Retur yang faktur asalnya faktur
  *    ini sendiri tidak dihitung di sini (perilaku lama tidak diubah).
+ *  - (PURCHASE) Retur Pembelian yang dipotongkan ke faktur ini.
  */
 export async function assertInvoiceNotOffset(
   invoiceType: 'SALES' | 'PURCHASE',
@@ -45,5 +46,17 @@ export async function assertInvoiceNotOffset(
         `Sisa tagihan faktur ini sudah dipotong Retur Penjualan ${ret[0].return_number}. VOID retur itu dulu.`,
       );
     }
+    return;
+  }
+  const ret: { return_number: string }[] = await manager.query(
+    `SELECT return_number FROM purchase_returns
+      WHERE applied_invoice_id = $1 AND posting_status = 'POSTED'
+      LIMIT 1`,
+    [invoiceId],
+  );
+  if (ret.length > 0) {
+    throw new BadRequestException(
+      `Sisa tagihan faktur ini sudah dipotong Retur Pembelian ${ret[0].return_number}. VOID retur itu dulu.`,
+    );
   }
 }

@@ -1033,17 +1033,12 @@ describe('PaymentsService', () => {
         lines: [
           {
             invoiceId: invoice.id,
-            methods: [
-              {
-                cashAccountId: outflowApprovalAccountId,
-                amount,
-                authorizationRequestId,
-              },
-            ],
+            methods: [{ cashAccountId: outflowApprovalAccountId, amount }],
           },
         ],
       },
       masterUser,
+      authorizationRequestId,
     );
     createdPaymentBatchIds.push(result.paymentBatch.id);
 
@@ -1341,13 +1336,8 @@ describe('PaymentsService', () => {
       totalAmount: 2_000_000,
     });
 
-    // limit tinggi -- DB dev/test sudah bertahun-tahun terisi faktur terbuka
-    // dari sesi lain (tidak ikut dibersihkan afterAll file ini), dan default
-    // limit=50 (urut invoice_date ASC lalu invoice_number ASC) bisa
-    // menyisihkan faktur baru dari test ini kalau tidak diberi ruang lebih.
     const result = await service.findOpenInvoicesList({
       invoiceType: PaymentInvoiceType.SALES,
-      limit: 200,
     });
 
     const rowA = result.invoices.find((i) => i.invoiceId === invoiceA.id);
@@ -1357,6 +1347,94 @@ describe('PaymentsService', () => {
     expect(rowA?.partyName).toBeTruthy();
     expect(rowB?.partyName).toBeTruthy();
     expect(rowA?.partyName).not.toBe(rowB?.partyName);
+  });
+
+  it('findOpenInvoicesList: tanpa limit menampilkan SEMUA faktur terbuka, termasuk yang ke-51 dst', async () => {
+    const supplierId = await createTestSupplier();
+    for (let i = 0; i < 55; i++) {
+      await createTestPurchaseInvoice({ supplierId, totalAmount: 1_000 });
+    }
+    const result = await service.findOpenInvoicesList({
+      invoiceType: PaymentInvoiceType.PURCHASE,
+      partyId: supplierId,
+    });
+    expect(result.invoices).toHaveLength(55);
+  });
+
+  it('CASH_OUTFLOW: satu persetujuan untuk semua baris; isi yang diubah sesudah disetujui -> 412 lagi', async () => {
+    const supplierId = await createTestSupplier();
+    const amount = cashOutflowThreshold + 1_000;
+    const invA = await createTestPurchaseInvoice({
+      supplierId,
+      totalAmount: amount,
+    });
+    const invB = await createTestPurchaseInvoice({
+      supplierId,
+      totalAmount: amount,
+    });
+    const entry = (invoiceIds: string[]) => ({
+      invoiceType: PaymentInvoiceType.PURCHASE,
+      paymentDate: daysAgoIso(0),
+      lines: invoiceIds.map((invoiceId) => ({
+        invoiceId,
+        methods: [{ cashAccountId: outflowApprovalAccountId, amount }],
+      })),
+    });
+    const expect412 = async (run: Promise<unknown>) => {
+      const err: unknown = await run.then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(HttpException);
+      expect((err as HttpException).getStatus()).toBe(412);
+      return (err as HttpException).getResponse() as StepUpRequiredBody;
+    };
+
+    const body = await expect412(
+      service.confirm(entry([invA.id, invB.id]), masterUser),
+    );
+    const requestId = body.authorizationRequestId;
+    await authorizationRequestsService.approve(requestId, supervisorUser);
+
+    // Nominal sama tapi faktur lain: persetujuan tidak boleh berlaku.
+    const invC = await createTestPurchaseInvoice({
+      supplierId,
+      totalAmount: amount,
+    });
+    await expect412(
+      service.confirm(entry([invA.id, invC.id]), masterUser, requestId),
+    );
+
+    const result = await service.confirm(
+      entry([invA.id, invB.id]),
+      masterUser,
+      requestId,
+    );
+    createdPaymentBatchIds.push(result.paymentBatch.id);
+    expect(result.payments).toHaveLength(2);
+
+    // Revisi: gerbang CASH_OUTFLOW punya persetujuannya sendiri.
+    const revised = entry([invA.id]);
+    const reviseBody = await expect412(
+      service.reviseBatch(
+        result.paymentBatch.id,
+        revised,
+        masterUser,
+        undefined,
+      ),
+    );
+    await authorizationRequestsService.approve(
+      reviseBody.authorizationRequestId,
+      supervisorUser,
+    );
+    const after = await service.reviseBatch(
+      result.paymentBatch.id,
+      revised,
+      masterUser,
+      undefined,
+      reviseBody.authorizationRequestId,
+    );
+    expect(after.payments).toHaveLength(1);
   });
 
   it('findOpenInvoicesList: search menyaring nomor faktur, limit membatasi jumlah baris', async () => {

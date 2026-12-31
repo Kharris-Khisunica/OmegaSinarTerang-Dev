@@ -38,6 +38,13 @@ export class CreatePurchaseReturnDto {
   @IsUUID()
   cashAccountId?: string;
 
+  // Faktur pembelian yang sisa tagihannya DIPOTONG retur ini. WAJIB kalau
+  // settlementType=REDUCE_INVOICE, WAJIB kosong kalau CASH — divalidasi di
+  // service. Bukan faktur ASAL barang (retur tetap tidak menunjuk itu).
+  @IsOptional()
+  @IsUUID()
+  appliedInvoiceId?: string;
+
   @IsOptional()
   @IsString()
   notes?: string;

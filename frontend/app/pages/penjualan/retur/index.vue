@@ -520,7 +520,7 @@ watch([effectiveCustomerId, settlementType], async ([customerId, type]) => {
   loadingOpenInvoices.value = true
   try {
     const res = await api.get<{ invoices: OpenInvoiceRow[] }>('/payments/open-invoices', {
-      invoiceType: 'SALES', partyId: customerId, limit: 200
+      invoiceType: 'SALES', partyId: customerId
     })
     openInvoices.value = res.invoices
   } catch {
