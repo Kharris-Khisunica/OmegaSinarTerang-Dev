@@ -15,7 +15,10 @@ import { Role } from '../../common/enums/role.enum';
 import { Audit } from '../audit/decorators/audit.decorator';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { AuthenticatedUser } from '../auth/types/jwt-payload.interface';
-import { SubmitOpeningBalanceDto } from './dto/submit-opening-balance.dto';
+import {
+  SetOpeningCashDto,
+  SubmitOpeningBalanceDto,
+} from './dto/submit-opening-balance.dto';
 import { OpeningBalanceImportService } from './opening-balance-import.service';
 import { OpeningBalanceService } from './opening-balance.service';
 
@@ -36,6 +39,18 @@ export class OpeningBalanceController {
   @Post()
   submit(@Body() dto: SubmitOpeningBalanceDto, @Req() req: RequestWithUser) {
     return this.openingBalanceService.submit(dto, req.user.sub);
+  }
+
+  // Saldo awal kas & bank (31 Des 2026) — nilai per akun, bisa diubah lagi.
+  @Get('cash')
+  getCash() {
+    return this.openingBalanceService.getOpeningCash();
+  }
+
+  @Audit('SET_OPENING_CASH', 'opening_balance')
+  @Post('cash')
+  setCash(@Body() dto: SetOpeningCashDto, @Req() req: RequestWithUser) {
+    return this.openingBalanceService.setOpeningCash(dto, req.user.sub);
   }
 
   @Get('verify')

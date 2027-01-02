@@ -108,6 +108,9 @@ const COVERED_SOURCE_TYPES = [
   'OPERATIONAL_EXPENSE',
   'OPERATIONAL_EXPENSE_EDIT_REVERSAL',
   'OPENING_AR_PAYMENT',
+  // Saldo awal kas bukan mutasi hari itu — masuk saldo pembuka (lihat
+  // computeClosingBasis()).
+  'OPENING_BALANCE',
 ];
 
 type Runner = DataSource | EntityManager;
@@ -643,10 +646,12 @@ export class DailyReportService {
       movement: string | null;
     }[] = await runner.query(
       `SELECT jel.account_id,
-              SUM(CASE WHEN je.entry_date < $2
+              SUM(CASE WHEN (je.entry_date < $2
+                               OR je.source_type = 'OPENING_BALANCE')
                          AND NOT (je.id = ANY($3::uuid[]))
                        THEN jel.debit_amount - jel.credit_amount ELSE 0 END) AS opening,
               SUM(CASE WHEN je.entry_date = $2
+                         AND je.source_type <> 'OPENING_BALANCE'
                          AND NOT (je.id = ANY($4::uuid[]))
                        THEN jel.debit_amount - jel.credit_amount ELSE 0 END) AS movement
          FROM journal_entry_lines jel

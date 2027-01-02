@@ -592,6 +592,12 @@ Detail penuh & jejak tanya-jawab di `docs/PERTANYAAN_KLIEN_BIAYA_OPERASIONAL*.md
   `lineValue`), pola sama Faktur Pembelian — bukan `qtyBaseUnit × unit_cost` yang membawa
   sisa pembulatan 4 desimal. Lot tetap menyimpan `unit_cost` 4 desimal, jadi `GET
   /opening-balance/verify` boleh menunjukkan selisih sebatas `roundingTolerance`.
+- **Saldo awal kas & bank** *(31 Des 2026, keputusan user, belum dikonfirmasi ulang ke klien)*:
+  bagian "Kas & Bank" di layar Saldo Awal (MASTER), `GET/POST /opening-balance/cash`. Yang
+  dikirim = saldo awal yang **diinginkan** per akun; yang dijurnal hanya selisihnya (Kas ↔ Modal
+  Pemilik, `source_type = OPENING_BALANCE`), **bertanggal `opening_balance_date` juga saat
+  koreksi** (pengecualian §2.2 yang sama dengan `koreksi` di bawah). Di Rekap Kas Harian dan
+  Laporan Harian jurnal ini dihitung **Saldo Awal** hari itu, bukan uang masuk.
 - Input saldo awal yang salah dibatalkan lewat `backend/src/scripts/void-opening-balance.ts`
   (jurnal pembalik bertanggal hari ini + `reverseIn`, tanpa hard-delete).
 - **Koreksi satu barang** lewat perintah `koreksi` di script yang sama *(keputusan user

@@ -395,6 +395,84 @@ describe('OpeningBalanceService', () => {
     expect(Number(movements[0].count)).toBe(0);
   });
 
+  it('saldo awal kas: input pertama & koreksi hanya menjurnal selisih, bertanggal saldo awal, balance', async () => {
+    const before = await service.getOpeningCash();
+    expect(before.openingDate).toBe(openingDateString);
+    const [a, b] = before.accounts;
+    const amountOf = (r: { accounts: { id: string; amount: number }[] }) =>
+      r.accounts.find((x) => x.id === a.id)!.amount;
+    const track = async (entryNumber: string) => {
+      const rows: { id: string; d: string }[] = await dataSource.query(
+        `SELECT id, entry_date::text AS d FROM journal_entries WHERE entry_number = $1`,
+        [entryNumber],
+      );
+      createdEntryIds.push(rows[0].id);
+      expect(rows[0].d).toBe(openingDateString);
+      const lines: { account_id: string; d: number; k: number }[] =
+        await dataSource.query(
+          `SELECT account_id, debit_amount::float AS d, credit_amount::float AS k
+             FROM journal_entry_lines WHERE journal_entry_id = $1 ORDER BY line_order`,
+          [rows[0].id],
+        );
+      return lines;
+    };
+
+    const first = await service.setOpeningCash(
+      {
+        lines: [
+          { accountId: a.id, amount: a.amount + 5_000_000 },
+          { accountId: b.id, amount: b.amount },
+        ],
+      },
+      userId,
+    );
+    const firstLines = await track(first.entryNumber);
+    expect(amountOf(first)).toBe(a.amount + 5_000_000);
+    // Akun yang tidak berubah tidak ikut dijurnal: kas + Modal saja.
+    expect(firstLines).toHaveLength(2);
+    expect(firstLines[0]).toMatchObject({ account_id: a.id, d: 5_000_000 });
+    expect(firstLines[1].k).toBe(5_000_000);
+
+    // Koreksi turun 2 jt -> kredit kas, debit Modal.
+    const second = await service.setOpeningCash(
+      { lines: [{ accountId: a.id, amount: a.amount + 3_000_000 }] },
+      userId,
+    );
+    const secondLines = await track(second.entryNumber);
+    expect(amountOf(second)).toBe(a.amount + 3_000_000);
+    expect(secondLines[0]).toMatchObject({ account_id: a.id, k: 2_000_000 });
+    expect(secondLines[1].d).toBe(2_000_000);
+
+    // Nilai yang sama (klik ganda) -> ditolak, tidak ada jurnal baru.
+    await expect(
+      service.setOpeningCash(
+        { lines: [{ accountId: a.id, amount: a.amount + 3_000_000 }] },
+        userId,
+      ),
+    ).rejects.toThrow('Tidak ada saldo awal');
+  });
+
+  it('saldo awal kas: akun bukan kas atau akun dobel -> ditolak', async () => {
+    await expect(
+      service.setOpeningCash(
+        { lines: [{ accountId: persediaanAccountId, amount: 1_000 }] },
+        userId,
+      ),
+    ).rejects.toThrow('akun kas/bank yang aktif');
+    const [a] = (await service.getOpeningCash()).accounts;
+    await expect(
+      service.setOpeningCash(
+        {
+          lines: [
+            { accountId: a.id, amount: 1 },
+            { accountId: a.id, amount: 2 },
+          ],
+        },
+        userId,
+      ),
+    ).rejects.toThrow('tidak boleh diisi dua kali');
+  });
+
   it('GET verify() -> difference 0 setelah semua submit di atas', async () => {
     const result = await service.verify();
     expect(result.difference).toBe(0);

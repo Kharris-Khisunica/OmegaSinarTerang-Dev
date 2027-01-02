@@ -1,5 +1,6 @@
 import { Type } from 'class-transformer';
 import {
+  ArrayMinSize,
   IsArray,
   IsNumber,
   IsOptional,
@@ -96,6 +97,25 @@ export class OpeningTitipanLineDto {
   @IsNumber()
   @IsPositive()
   qtyBaseUnit: number;
+}
+
+/** Saldo awal satu akun kas/bank — nilai AKHIR yang diinginkan, bukan tambahan. */
+export class OpeningCashLineDto {
+  @IsUUID()
+  accountId: string;
+
+  @Type(() => Number)
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0, { message: 'Saldo awal kas/bank tidak boleh minus.' })
+  amount: number;
+}
+
+export class SetOpeningCashDto {
+  @IsArray()
+  @ArrayMinSize(1)
+  @ValidateNested({ each: true })
+  @Type(() => OpeningCashLineDto)
+  lines: OpeningCashLineDto[];
 }
 
 export class SubmitOpeningBalanceDto {

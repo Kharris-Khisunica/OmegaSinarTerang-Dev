@@ -33,6 +33,7 @@ import {
 import { WarehouseMutationLine } from '../warehouse-mutations/entities/warehouse-mutation-line.entity';
 import {
   OpeningTitipanLineDto,
+  SetOpeningCashDto,
   SubmitOpeningBalanceDto,
 } from './dto/submit-opening-balance.dto';
 
@@ -42,6 +43,20 @@ export interface OpeningBalanceSubmitResult {
   journalEntry: JournalEntry | null;
   /** Nomor mutasi titipan saldo awal (GD), satu per pelanggan. */
   titipanMutationNumbers: string[];
+}
+
+export interface OpeningCashAccount {
+  id: string;
+  code: string;
+  name: string;
+  /** Saldo awal yang berlaku sekarang (0 = belum diisi). */
+  amount: number;
+}
+
+export interface OpeningCashResult {
+  /** settings.opening_balance_date — null kalau belum diisi. */
+  openingDate: string | null;
+  accounts: OpeningCashAccount[];
 }
 
 export interface OpeningBalanceVerifyResult {
@@ -336,6 +351,127 @@ export class OpeningBalanceService {
       );
 
       return { stockMovements, journalEntry, titipanMutationNumbers };
+    });
+  }
+
+  /** Saldo awal yang berlaku per akun kas/bank aktif (31 Des 2026). */
+  async getOpeningCash(
+    manager: EntityManager = this.dataSource.manager,
+  ): Promise<OpeningCashResult> {
+    const settings: { value: string }[] = await manager.query(
+      `SELECT value FROM settings WHERE key = 'opening_balance_date'`,
+    );
+    const rows: { id: string; code: string; name: string; amount: string }[] =
+      await manager.query(
+        `SELECT coa.id, coa.code, coa.name,
+                COALESCE((SELECT SUM(jel.debit_amount - jel.credit_amount)
+                            FROM journal_entry_lines jel
+                            JOIN journal_entries je ON je.id = jel.journal_entry_id
+                           WHERE jel.account_id = coa.id
+                             AND je.source_type = 'OPENING_BALANCE'
+                             AND NOT EXISTS (SELECT 1 FROM journal_entries r
+                                              WHERE r.reversed_entry_id = je.id)
+                         ), 0) AS amount
+           FROM chart_of_accounts coa
+          WHERE coa.is_cash_account = true AND coa.is_active = true
+            AND coa.is_postable = true
+          ORDER BY coa.code`,
+      );
+    return {
+      openingDate: settings[0]?.value || null,
+      accounts: rows.map((r) => ({ ...r, amount: Number(r.amount) })),
+    };
+  }
+
+  /**
+   * Menetapkan saldo awal kas/bank. Nilai yang dikirim = saldo awal yang
+   * DIINGINKAN; yang dijurnal hanya SELISIHNYA dari yang berlaku sekarang
+   * (penyeimbang Modal), bertanggal saldo awal — jadi input pertama dan
+   * koreksi memakai jalur yang sama, tanpa menghapus jurnal lama (§2.1).
+   * Koreksi bertanggal saldo awal, bukan hari ini: pengecualian yang sama
+   * dengan koreksi saldo awal stok (§3 "Saldo Awal"). Kirim ulang nilai yang
+   * sama (klik ganda) ditolak karena selisihnya nol.
+   */
+  async setOpeningCash(
+    dto: SetOpeningCashDto,
+    userId: string,
+  ): Promise<OpeningCashResult & { entryNumber: string }> {
+    const ids = dto.lines.map((l) => l.accountId);
+    if (new Set(ids).size !== ids.length) {
+      throw new BadRequestException(
+        'Akun kas/bank yang sama tidak boleh diisi dua kali.',
+      );
+    }
+
+    return this.dataSource.transaction(async (manager) => {
+      await manager.query(
+        `SELECT pg_advisory_xact_lock(hashtext('opening_cash'))`,
+      );
+      const openingDate = await this.resolveOpeningDate(manager);
+      await this.periodLockValidatorService.assertOpeningBalanceDate(
+        openingDate,
+        manager,
+      );
+
+      const { accounts } = await this.getOpeningCash(manager);
+      const byId = new Map(accounts.map((a) => [a.id, a]));
+      const lines: PostJournalLineDto[] = [];
+      let netCents = 0;
+      let isCorrection = false;
+      for (const line of dto.lines) {
+        const account = byId.get(line.accountId);
+        if (!account) {
+          throw new BadRequestException(
+            'Saldo awal hanya bisa diisi untuk akun kas/bank yang aktif.',
+          );
+        }
+        const deltaCents =
+          Math.round(line.amount * 100) - Math.round(account.amount * 100);
+        if (deltaCents === 0) continue;
+        if (account.amount !== 0) isCorrection = true;
+        netCents += deltaCents;
+        lines.push({
+          accountId: account.id,
+          debit: Math.max(deltaCents, 0) / 100,
+          credit: Math.max(-deltaCents, 0) / 100,
+          description: `Saldo awal ${account.name}`,
+        });
+      }
+      if (lines.length === 0) {
+        throw new BadRequestException(
+          'Tidak ada saldo awal kas/bank yang berubah.',
+        );
+      }
+      if (netCents !== 0) {
+        lines.push({
+          accountId: await this.accountResolverService.resolveSingleActive(
+            'is_opening_balance_equity_account = true',
+            'Modal (penyeimbang saldo awal)',
+            manager,
+          ),
+          debit: Math.max(-netCents, 0) / 100,
+          credit: Math.max(netCents, 0) / 100,
+          description: 'Saldo awal — penyeimbang Modal',
+        });
+      }
+
+      const entry = await this.journalPosterService.post(
+        {
+          entryDate: openingDate,
+          description: isCorrection
+            ? 'Koreksi Saldo Awal Kas & Bank'
+            : 'Saldo Awal Kas & Bank',
+          sourceType: 'OPENING_BALANCE',
+          sourceId: null,
+          createdBy: userId,
+          lines,
+        },
+        manager,
+      );
+      return {
+        ...(await this.getOpeningCash(manager)),
+        entryNumber: entry.entryNumber,
+      };
     });
   }
 

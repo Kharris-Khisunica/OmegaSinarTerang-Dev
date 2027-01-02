@@ -59,6 +59,9 @@ const CASH_DAILY_COLUMNS: ExportColumn[] = [
  * keduanya sama-sama SUM(debit-credit) dengan batas atas hari N (satunya
  * `< N+1`, satunya `<= N` yang notasinya `< N` untuk kueri hari N+1
  * ditambah pergerakan hari N -- lihat test).
+ *
+ * Saldo Awal kas (31 Des 2026) bertanggal sama dengan hari transaksi pertama
+ * — jurnalnya dihitung sebagai Saldo Awal hari itu, bukan uang Masuk.
  */
 @Injectable()
 export class CashDailyReportService {
@@ -86,7 +89,9 @@ export class CashDailyReportService {
         `SELECT jel.account_id, SUM(jel.debit_amount - jel.credit_amount) AS balance
            FROM journal_entry_lines jel
            JOIN journal_entries je ON je.id = jel.journal_entry_id
-          WHERE jel.account_id = ANY($1) AND je.entry_date < $2
+          WHERE jel.account_id = ANY($1)
+            AND (je.entry_date < $2
+                 OR (je.entry_date = $2 AND je.source_type = 'OPENING_BALANCE'))
           GROUP BY jel.account_id`,
         [accountIds, date],
       );
@@ -103,6 +108,7 @@ export class CashDailyReportService {
          FROM journal_entry_lines jel
          JOIN journal_entries je ON je.id = jel.journal_entry_id
         WHERE jel.account_id = ANY($1) AND je.entry_date = $2
+          AND je.source_type <> 'OPENING_BALANCE'
         GROUP BY jel.account_id`,
       [accountIds, date],
     );

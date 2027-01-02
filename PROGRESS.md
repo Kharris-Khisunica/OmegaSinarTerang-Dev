@@ -4812,6 +4812,17 @@ Ditemukan saat menelusuri pembayaran supplier di salinan data klien. Migration `
   Pengeluaran Kas, dan Barter Barang — tombol X, Esc, klik di luar, pindah menu, tutup tab.
   Hanya bertanya kalau isinya berbeda dari semula.
 
+### Saldo awal kas & bank (31 Des 2026)
+
+*Keputusan user 31 Des 2026 — belum dikonfirmasi ulang ke klien. Aturan di CLAUDE.md §3
+"Saldo Awal". Tanpa migration.*
+
+- `GET/POST /opening-balance/cash` (MASTER) + `<OpeningCashCard>` di layar Saldo Awal. Koreksi =
+  ganti angka lalu simpan lagi; hanya selisih yang dijurnal, jejak audit `SET_OPENING_CASH`.
+- Rekap Kas Harian & Laporan Harian: jurnal saldo awal masuk kolom Saldo Awal / sisa hari
+  sebelumnya, bukan Masuk / Mutasi Kas Lain.
+- Kartu "Kas Tersedia" di Dashboard **tidak dibuat** (keputusan user).
+
 ## 5. UAT Mingguan
 
 Diikuti **Master dan operator**. Operator wajib ikut sejak minggu pertama — dialah yang menemukan hambatan input.

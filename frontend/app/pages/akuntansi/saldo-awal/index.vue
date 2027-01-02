@@ -241,6 +241,8 @@ const errorColumns: Column<ImportError>[] = [
       :description="`Nilai lot pembuka ${formatRupiah(verifyResult.lotValue)} vs saldo akun Persediaan ${formatRupiah(verifyResult.ledgerValue)} (sumber: source_type = OPENING_BALANCE).`"
     />
 
+    <OpeningCashCard />
+
     <UPageCard
       title="Impor dari Excel"
       description="Unduh template, isi sheet Stok / Stok BS / Piutang / Hutang / Titipan, lalu unggah. File hanya dibaca sebagai pratinjau — posting terjadi setelah tombol Posting ditekan."

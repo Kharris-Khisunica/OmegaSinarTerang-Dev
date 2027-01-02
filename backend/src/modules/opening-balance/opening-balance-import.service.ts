@@ -141,6 +141,7 @@ export class OpeningBalanceImportService {
       'Stok BS: Kode Supplier Asal boleh kosong, tapi barang tanpa supplier asal TIDAK akan muncul di Retur Pembelian. Isi kalau barangnya mau diretur ke supplier.',
       'Titipan: barang yang SUDAH dibeli & dibayar pelanggan sebelum saldo awal tapi masih disimpan di toko. Barang ini BUKAN stok toko — jangan ikut ditulis di sheet "Stok". Tidak ada nilai rupiah. Satuan boleh dikosongkan = satuan terbesar.',
       'Titipan barang rusak milik pelanggan (untuk ditukar) TIDAK ditulis di sini — diproses sebagai Retur Penjualan Tanpa Faktur saat diselesaikan.',
+      'Saldo awal kas & bank TIDAK diisi di file ini — isi langsung di layar Saldo Awal, bagian "Kas & Bank".',
       'Tanggal saldo awal = settings.opening_balance_date (tidak diisi di file).',
       'File hanya DIBACA sebagai pratinjau — posting baru terjadi setelah tombol Posting di layar ditekan.',
     ].forEach((line) => info.addRow([line]));
